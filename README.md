@@ -16,6 +16,20 @@ Because it polls your Jellyfin server directly and talks to Discord Desktop over
   - Built-in **Settings** dialog with masked API key input and a **Test Connection** button.
 - **100% Discord ToS-safe:** Uses Discord Desktop's official local IPC socket — no Discord login, user token, or Developer Portal setup required.
 
+## Screenshots
+
+Moonfin detected but no playback:
+<img width="300" alt="4-2026-11-26_22-43-48_Discord" src="https://github.com/user-attachments/assets/f2ddced9-c5bc-4602-b075-0545f4eded24" />
+
+Moonfin detected, with playback active:
+<img width="300" alt="3-2026-11-26_23-12-49" src="https://github.com/user-attachments/assets/e10edbb0-1e26-4b5a-bddd-a87aeaf29d7a" />
+
+Moonfin Discord RPC Settings menu:
+<img width="450" alt="2-2026-11-26_23-14-19" src="https://github.com/user-attachments/assets/301a5477-8a36-4024-847f-f4c2ba3185de" />
+
+Moonfin Discord Now Playing view:
+<img width="300" alt="1-2026-11-26_23-13-38" src="https://github.com/user-attachments/assets/bdf163e9-fe47-4caf-afdf-a6dd0aa3fdd4" />
+
 ## Installation
 
 ### Option 1: Download Pre-Built Release (Recommended)
