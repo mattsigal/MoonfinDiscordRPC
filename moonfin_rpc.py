@@ -1,0 +1,1378 @@
+"""Moonfin Discord Rich Presence — Cross-Platform Companion App.
+
+Polls a Jellyfin server's /Sessions endpoint for a configured user and sends
+official local-IPC Rich Presence ("Watching Moonfin") to Discord Desktop,
+with a system tray icon, remote Play/Pause media control, and Settings UI.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+TICKS_PER_SECOND = 10_000_000
+PIPE_COUNT = 10
+SEEK_DRIFT_THRESHOLD_SEC = 5
+DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
+DEFAULT_SMALL_IMAGE_KEY = "moonfin"
+IS_WINDOWS = sys.platform == "win32"
+
+ENV_KEYS = (
+    "DISCORD_CLIENT_ID",
+    "JELLYFIN_URL",
+    "JELLYFIN_API_KEY",
+    "JELLYFIN_USERNAME",
+    "JELLYFIN_CLIENT_FILTER",
+    "DISCORD_SMALL_IMAGE_KEY",
+    "POLL_INTERVAL_SECONDS",
+    "PAUSE_TIMEOUT_SECONDS",
+)
+
+
+def get_asset_dir() -> Path:
+    """Locate bundled icon assets whether running from source or PyInstaller."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidate = Path(sys._MEIPASS) / "assets"  # type: ignore[attr-defined]
+        if candidate.exists():
+            return candidate
+    here = Path(__file__).resolve().parent
+    if (here / "assets").exists():
+        return here / "assets"
+    return here
+
+
+def get_config_path() -> Path:
+    """Return .env path: local .env if present (portable/dev), else OS user config dir."""
+    if not getattr(sys, "frozen", False):
+        local_env = Path(__file__).resolve().parent / ".env"
+        if local_env.exists():
+            return local_env
+
+    if IS_WINDOWS:
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+    cfg_dir = base / "MoonfinDiscordRPC"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_dir / "config.env"
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not path.exists():
+        return env
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k.strip()] = v
+    return env
+
+
+def save_dotenv(path: Path, cfg: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={cfg.get(k, '').strip()}" for k in ENV_KEYS]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_config(raw_cfg: dict[str, str]) -> dict[str, str]:
+    return {
+        "DISCORD_CLIENT_ID": (
+            raw_cfg.get("DISCORD_CLIENT_ID")
+            or os.environ.get("DISCORD_CLIENT_ID")
+            or DEFAULT_DISCORD_CLIENT_ID
+        ).strip(),
+        "JELLYFIN_URL": (
+            raw_cfg.get("JELLYFIN_URL") or os.environ.get("JELLYFIN_URL", "")
+        ).strip(),
+        "JELLYFIN_API_KEY": (
+            raw_cfg.get("JELLYFIN_API_KEY") or os.environ.get("JELLYFIN_API_KEY", "")
+        ).strip(),
+        "JELLYFIN_USERNAME": (
+            raw_cfg.get("JELLYFIN_USERNAME") or os.environ.get("JELLYFIN_USERNAME", "")
+        ).strip(),
+        "JELLYFIN_CLIENT_FILTER": raw_cfg.get("JELLYFIN_CLIENT_FILTER", "").strip(),
+        "DISCORD_SMALL_IMAGE_KEY": (
+            raw_cfg.get("DISCORD_SMALL_IMAGE_KEY") or DEFAULT_SMALL_IMAGE_KEY
+        ).strip(),
+        "POLL_INTERVAL_SECONDS": (
+            raw_cfg.get("POLL_INTERVAL_SECONDS") or "10"
+        ).strip(),
+        "PAUSE_TIMEOUT_SECONDS": (
+            raw_cfg.get("PAUSE_TIMEOUT_SECONDS") or "0"
+        ).strip(),
+    }
+
+
+def is_config_complete(cfg: dict[str, str]) -> bool:
+    return all(
+        cfg.get(k, "").strip()
+        for k in (
+            "DISCORD_CLIENT_ID",
+            "JELLYFIN_URL",
+            "JELLYFIN_API_KEY",
+            "JELLYFIN_USERNAME",
+        )
+    )
+
+
+def _unix_ipc_candidates() -> list[str]:
+    """Candidate directories for Discord's local IPC socket on macOS/Linux."""
+    roots: list[str] = []
+    for var in ("XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"):
+        val = os.environ.get(var)
+        if val:
+            roots.append(val.rstrip("/"))
+    if "/tmp" not in roots:
+        roots.append("/tmp")
+
+    subdirs = (
+        "",
+        "app/com.discordapp.Discord",
+        "snap.discord",
+        "app/com.discordapp.DiscordCanary",
+        "app/com.discordapp.DiscordPTB",
+    )
+    paths: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        for sub in subdirs:
+            base = f"{root}/{sub}" if sub else root
+            for i in range(PIPE_COUNT):
+                p = f"{base}/discord-ipc-{i}"
+                if p not in seen:
+                    seen.add(p)
+                    paths.append(p)
+    return paths
+
+
+class DiscordIPC:
+    """Cross-platform Discord local IPC client (Windows named pipe / POSIX Unix socket)."""
+
+    def __init__(self, client_id: str) -> None:
+        self.client_id = client_id
+        self._pipe: Any = None
+        self._sock: socket.socket | None = None
+
+    def connect(self) -> bool:
+        if self._pipe is not None or self._sock is not None:
+            return True
+
+        if IS_WINDOWS:
+            for i in range(PIPE_COUNT):
+                pipe_path = rf"\\.\pipe\discord-ipc-{i}"
+                try:
+                    self._pipe = open(pipe_path, "r+b", buffering=0)
+                    self._send(0, {"v": 1, "client_id": self.client_id})
+                    self._recv()
+                    return True
+                except OSError:
+                    self.close()
+            return False
+
+        if not hasattr(socket, "AF_UNIX"):
+            return False
+        for path in _unix_ipc_candidates():
+            if not os.path.exists(path):
+                continue
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5)
+                sock.connect(path)
+                self._sock = sock
+                self._send(0, {"v": 1, "client_id": self.client_id})
+                self._recv()
+                return True
+            except OSError:
+                self.close()
+        return False
+
+    def close(self) -> None:
+        if self._pipe is not None:
+            try:
+                self._pipe.close()
+            except OSError:
+                pass
+            self._pipe = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _write_exact(self, data: bytes) -> None:
+        if self._pipe is not None:
+            self._pipe.write(data)
+        elif self._sock is not None:
+            self._sock.sendall(data)
+        else:
+            raise OSError("Discord IPC not connected")
+
+    def _read_exact(self, n: int) -> bytes:
+        if self._pipe is not None:
+            chunk = self._pipe.read(n)
+            if not chunk or len(chunk) < n:
+                raise OSError("Discord IPC pipe closed")
+            return chunk
+        if self._sock is not None:
+            buf = bytearray()
+            while len(buf) < n:
+                part = self._sock.recv(n - len(buf))
+                if not part:
+                    raise OSError("Discord IPC socket closed")
+                buf.extend(part)
+            return bytes(buf)
+        raise OSError("Discord IPC not connected")
+
+    def _send(self, opcode: int, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        header = struct.pack("<II", opcode, len(data))
+        self._write_exact(header + data)
+
+    def _recv(self) -> tuple[int, dict[str, Any]]:
+        header = self._read_exact(8)
+        opcode, length = struct.unpack("<II", header)
+        body = self._read_exact(length)
+        return opcode, json.loads(body.decode("utf-8"))
+
+    def set_activity(self, activity: dict[str, Any] | None) -> bool:
+        if not self.connect():
+            return False
+        args: dict[str, Any] = {"pid": os.getpid()}
+        if activity is not None:
+            args["activity"] = activity
+        try:
+            self._send(
+                1,
+                {
+                    "cmd": "SET_ACTIVITY",
+                    "args": args,
+                    "nonce": str(uuid.uuid4()),
+                },
+            )
+            self._recv()
+            return True
+        except OSError:
+            self.close()
+            return False
+
+
+def fetch_sessions(jellyfin_url: str, api_key: str) -> list[dict[str, Any]]:
+    url = f"{jellyfin_url.rstrip('/')}/Sessions"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "X-Emby-Token": api_key,
+            "Authorization": f'MediaBrowser Token="{api_key}"',
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_playstate_command(
+    jellyfin_url: str, api_key: str, session_id: str, command: str
+) -> bool:
+    """Send a Jellyfin remote playstate command (Pause, Unpause, PlayPause)."""
+    url = f"{jellyfin_url.rstrip('/')}/Sessions/{session_id}/Playing/{command}"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        method="POST",
+        headers={
+            "X-Emby-Token": api_key,
+            "Authorization": f'MediaBrowser Token="{api_key}"',
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            return True
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def pick_user_session(
+    sessions: list[dict[str, Any]],
+    username: str,
+    client_filter: str = "",
+) -> dict[str, Any] | None:
+    target = username.strip().lower()
+    cf = client_filter.strip().lower()
+    candidates: list[dict[str, Any]] = []
+    for s in sessions:
+        if not s.get("NowPlayingItem"):
+            continue
+        if (s.get("UserName") or "").strip().lower() != target:
+            continue
+        if cf and cf not in (s.get("Client") or "").lower():
+            continue
+        candidates.append(s)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda s: bool((s.get("PlayState") or {}).get("IsPaused")))
+    return candidates[0]
+
+
+def _clamp(text: str, limit: int = 128) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def build_activity(
+    session: dict[str, Any],
+    jellyfin_url: str,
+    small_image_key: str = DEFAULT_SMALL_IMAGE_KEY,
+    now: float | None = None,
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    """Build Discord activity dict and a comparison fingerprint."""
+    now = time.time() if now is None else now
+    item = session["NowPlayingItem"]
+    play_state = session.get("PlayState") or {}
+    is_paused = bool(play_state.get("IsPaused"))
+    item_type = item.get("Type") or ""
+    item_id = item.get("Id") or ""
+    name = item.get("Name") or "Unknown"
+    base_url = jellyfin_url.rstrip("/")
+
+    activity_type = 3  # Watching
+    details = name
+    state = ""
+    image_id = item_id
+    large_text = name
+
+    if item_type == "Episode":
+        series = item.get("SeriesName") or ""
+        season = item.get("ParentIndexNumber")
+        ep = item.get("IndexNumber")
+        ep_code = ""
+        if season is not None and ep is not None:
+            ep_code = f"S{season}E{ep}"
+        elif ep is not None:
+            ep_code = f"E{ep}"
+        state = " • ".join(p for p in (series, ep_code) if p) or "TV Show"
+        large_text = series or name
+        if not (item.get("ImageTags") or {}).get("Primary") and item.get("SeriesId"):
+            image_id = item["SeriesId"]
+    elif item_type == "Movie":
+        year = item.get("ProductionYear")
+        details = f"{name} ({year})" if year else name
+        genres = item.get("Genres") or []
+        state = " • ".join(genres[:2]) if genres else "Movie"
+    elif item_type == "Audio":
+        activity_type = 2  # Listening
+        artists = item.get("Artists") or []
+        album = item.get("Album") or ""
+        artist_str = ", ".join(artists[:2])
+        state = " • ".join(p for p in (artist_str, album) if p) or "Music"
+        large_text = album or name
+        if not (item.get("ImageTags") or {}).get("Primary") and item.get("AlbumId"):
+            image_id = item["AlbumId"]
+    else:
+        channel = item.get("ChannelName") or ""
+        state = channel or item_type or "Watching"
+
+    details = _clamp(details)
+    if len(details) < 2:
+        details = details.ljust(2)
+    state = _clamp(state)
+    if state and len(state) < 2:
+        state = state.ljust(2)
+
+    assets: dict[str, str] = {
+        "large_image": f"{base_url}/Items/{image_id}/Images/Primary?maxWidth=512",
+        "large_text": _clamp(large_text),
+        "small_image": small_image_key,
+        "small_text": "Paused • Moonfin" if is_paused else "Moonfin",
+    }
+
+    activity: dict[str, Any] = {
+        "type": activity_type,
+        "details": details,
+        "assets": assets,
+    }
+    if state:
+        activity["state"] = state
+
+    pos_ticks = play_state.get("PositionTicks") or 0
+    runtime_ticks = item.get("RunTimeTicks") or 0
+    start_ts: int | None = None
+    if not is_paused and runtime_ticks > 0:
+        pos_sec = pos_ticks / TICKS_PER_SECOND
+        runtime_sec = runtime_ticks / TICKS_PER_SECOND
+        start_ts = int(now - pos_sec)
+        end_ts = int(start_ts + runtime_sec)
+        activity["timestamps"] = {"start": start_ts, "end": end_ts}
+
+    fingerprint = (item_id, is_paused, details, state, image_id)
+    return activity, (fingerprint, start_ts)
+
+
+def needs_update(
+    prev_meta: tuple[Any, ...] | None,
+    curr_meta: tuple[Any, ...],
+) -> bool:
+    if prev_meta is None:
+        return True
+    prev_fp, prev_start = prev_meta
+    curr_fp, curr_start = curr_meta
+    if prev_fp != curr_fp:
+        return True
+    if (prev_start is None) != (curr_start is None):
+        return True
+    if prev_start is not None and curr_start is not None:
+        return abs(prev_start - curr_start) > SEEK_DRIFT_THRESHOLD_SEC
+    return False
+
+
+class RPCService:
+    """Background polling service with live config reload & playback control."""
+
+    def __init__(self, cfg: dict[str, str], on_status: Any = None) -> None:
+        self._lock = threading.Lock()
+        self._cfg = dict(cfg)
+        self._config_dirty = False
+        self._on_status = on_status
+
+        self._paused = False
+        self._status = "Idle" if is_config_complete(cfg) else "Not configured"
+        self._session_id: str | None = None
+        self._media_paused = False
+        self._can_remote_control = False
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def get_config(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._cfg)
+
+    def reload_config(self, cfg: dict[str, str]) -> None:
+        with self._lock:
+            self._cfg = dict(cfg)
+            self._config_dirty = True
+        self._set_status("Idle" if is_config_complete(cfg) else "Not configured")
+        self._wake_event.set()
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    @property
+    def status(self) -> str:
+        with self._lock:
+            return self._status
+
+    @property
+    def media_control_state(self) -> tuple[bool, bool]:
+        """Return (can_control, is_media_paused)."""
+        with self._lock:
+            return (
+                bool(self._session_id and self._can_remote_control),
+                self._media_paused,
+            )
+
+    def _set_media_state(
+        self, session_id: str | None, media_paused: bool, can_control: bool
+    ) -> None:
+        with self._lock:
+            self._session_id = session_id
+            self._media_paused = media_paused
+            self._can_remote_control = can_control
+
+    def toggle_media_playback(self) -> None:
+        with self._lock:
+            sid = self._session_id
+            can_ctrl = self._can_remote_control
+            was_paused = self._media_paused
+            jf_url = self._cfg.get("JELLYFIN_URL", "")
+            api_key = self._cfg.get("JELLYFIN_API_KEY", "")
+        if not sid or not can_ctrl or not jf_url or not api_key:
+            return
+        cmd = "Unpause" if was_paused else "Pause"
+
+        def _worker() -> None:
+            if send_playstate_command(jf_url, api_key, sid, cmd):
+                self._set_media_state(sid, not was_paused, True)
+                if self._on_status is not None:
+                    self._on_status()
+                for delay in (0.8, 1.7):
+                    if self._stop_event.wait(delay):
+                        return
+                    self._wake_event.set()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_status(self, text: str) -> None:
+        changed = False
+        with self._lock:
+            if self._status != text:
+                self._status = text
+                changed = True
+        if changed and self._on_status is not None:
+            self._on_status()
+
+    def start(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        with self._lock:
+            self._paused = False
+            ready = is_config_complete(self._cfg)
+        self._set_status("Idle" if ready else "Not configured")
+        self._wake_event.set()
+
+    def pause(self) -> None:
+        with self._lock:
+            self._paused = True
+        self._set_status("RPC Disabled")
+        self._wake_event.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def _run(self) -> None:
+        cfg = self.get_config()
+        rpc = DiscordIPC(cfg["DISCORD_CLIENT_ID"])
+        last_meta: tuple[Any, ...] | None = None
+        paused_since: float | None = None
+        active_on_discord = False
+
+        try:
+            while not self._stop_event.is_set():
+                self._wake_event.clear()
+
+                with self._lock:
+                    dirty = self._config_dirty
+                    if dirty:
+                        cfg = dict(self._cfg)
+                        self._config_dirty = False
+                if dirty:
+                    if active_on_discord:
+                        rpc.set_activity(None)
+                        active_on_discord = False
+                        last_meta = None
+                    if rpc.client_id != cfg["DISCORD_CLIENT_ID"]:
+                        rpc.close()
+                        rpc = DiscordIPC(cfg["DISCORD_CLIENT_ID"])
+
+                poll_sec = min(60, max(2, int(cfg.get("POLL_INTERVAL_SECONDS") or "10")))
+                pause_timeout = int(cfg.get("PAUSE_TIMEOUT_SECONDS") or "0")
+
+                if not is_config_complete(cfg):
+                    self._set_media_state(None, False, False)
+                    if active_on_discord:
+                        rpc.set_activity(None)
+                        active_on_discord = False
+                        last_meta = None
+                    self._set_status("Not configured")
+                    self._wake_event.wait(poll_sec)
+                    continue
+
+                jf_url = cfg["JELLYFIN_URL"]
+                api_key = cfg["JELLYFIN_API_KEY"]
+                username = cfg["JELLYFIN_USERNAME"]
+                client_filter = cfg.get("JELLYFIN_CLIENT_FILTER", "")
+                small_image = cfg.get("DISCORD_SMALL_IMAGE_KEY") or DEFAULT_SMALL_IMAGE_KEY
+
+                if self.is_paused:
+                    paused_since = None
+                    if active_on_discord:
+                        rpc.set_activity(None)
+                        active_on_discord = False
+                        last_meta = None
+                    try:
+                        sessions = fetch_sessions(jf_url, api_key)
+                        s = pick_user_session(sessions, username, client_filter)
+                        if s:
+                            self._set_media_state(
+                                s.get("Id"),
+                                bool((s.get("PlayState") or {}).get("IsPaused")),
+                                bool(s.get("SupportsRemoteControl")),
+                            )
+                        else:
+                            self._set_media_state(None, False, False)
+                    except (
+                        urllib.error.URLError,
+                        TimeoutError,
+                        json.JSONDecodeError,
+                        OSError,
+                    ):
+                        pass
+                    self._wake_event.wait(poll_sec)
+                    continue
+
+                try:
+                    sessions = fetch_sessions(jf_url, api_key)
+                    session = pick_user_session(sessions, username, client_filter)
+                    now = time.time()
+
+                    if session is None:
+                        paused_since = None
+                        self._set_media_state(None, False, False)
+                        if active_on_discord:
+                            rpc.set_activity(None)
+                            active_on_discord = False
+                            last_meta = None
+                        self._set_status("Idle")
+                    else:
+                        is_paused = bool(
+                            (session.get("PlayState") or {}).get("IsPaused")
+                        )
+                        self._set_media_state(
+                            session.get("Id"),
+                            is_paused,
+                            bool(session.get("SupportsRemoteControl")),
+                        )
+                        if is_paused:
+                            paused_since = paused_since or now
+                            if (
+                                pause_timeout >= 0
+                                and (now - paused_since) >= pause_timeout
+                            ):
+                                if active_on_discord:
+                                    rpc.set_activity(None)
+                                    active_on_discord = False
+                                    last_meta = None
+                                self._set_status("Idle (Playback paused)")
+                                self._wake_event.wait(poll_sec)
+                                continue
+                        else:
+                            paused_since = None
+
+                        activity, curr_meta = build_activity(
+                            session, jf_url, small_image, now=now
+                        )
+                        label = activity.get("state") or activity["details"]
+                        verb = "Listening" if activity["type"] == 2 else "Watching"
+                        if not active_on_discord or needs_update(last_meta, curr_meta):
+                            if rpc.set_activity(activity):
+                                active_on_discord = True
+                                last_meta = curr_meta
+                                self._set_status(f"{verb}: {label}")
+                            else:
+                                active_on_discord = False
+                                last_meta = None
+                                self._set_status("Waiting for Discord")
+                        else:
+                            self._set_status(f"{verb}: {label}")
+                except (
+                    urllib.error.URLError,
+                    TimeoutError,
+                    json.JSONDecodeError,
+                    OSError,
+                ):
+                    self._set_status("Reconnecting…")
+
+                self._wake_event.wait(poll_sec)
+        finally:
+            if active_on_discord:
+                rpc.set_activity(None)
+            rpc.close()
+
+
+# --- Settings Dialog (stdlib tkinter) ---
+
+_settings_lock = threading.Lock()
+_settings_open = False
+
+
+def open_settings_dialog(
+    config_path: Path, asset_dir: Path, service: RPCService
+) -> None:
+    """Open the Settings window on its own thread (single instance)."""
+    global _settings_open
+    with _settings_lock:
+        if _settings_open:
+            return
+        _settings_open = True
+
+    def _ui() -> None:
+        global _settings_open
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+
+            cfg = service.get_config()
+            root = tk.Tk()
+            root.title("Moonfin Discord RPC — Settings")
+            root.resizable(False, False)
+
+            if IS_WINDOWS and (asset_dir / "moonfin.ico").exists():
+                try:
+                    root.iconbitmap(str(asset_dir / "moonfin.ico"))
+                except tk.TclError:
+                    pass
+            elif (asset_dir / "moonfin.png").exists():
+                try:
+                    root.iconphoto(True, tk.PhotoImage(file=str(asset_dir / "moonfin.png")))
+                except tk.TclError:
+                    pass
+
+            frm = ttk.Frame(root, padding=14)
+            frm.grid(sticky="nsew")
+
+            url_var = tk.StringVar(value=cfg.get("JELLYFIN_URL", ""))
+            key_var = tk.StringVar(value=cfg.get("JELLYFIN_API_KEY", ""))
+            user_var = tk.StringVar(value=cfg.get("JELLYFIN_USERNAME", ""))
+            filter_var = tk.StringVar(value=cfg.get("JELLYFIN_CLIENT_FILTER", ""))
+            poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
+            show_key_var = tk.BooleanVar(value=False)
+            msg_var = tk.StringVar(value="")
+
+            rows = [
+                ("Jellyfin Server URL:", url_var, False),
+                ("Jellyfin API Key:", key_var, True),
+                ("Jellyfin Username:", user_var, False),
+                ("Client Filter (optional):", filter_var, False),
+                ("Poll Interval (2–60 seconds):", poll_var, False),
+            ]
+            key_entry: ttk.Entry | None = None
+            for r, (label, var, masked) in enumerate(rows):
+                ttk.Label(frm, text=label).grid(
+                    row=r, column=0, sticky="w", pady=4, padx=(0, 10)
+                )
+                entry = ttk.Entry(
+                    frm, textvariable=var, width=40, show="•" if masked else ""
+                )
+                entry.grid(row=r, column=1, sticky="ew", pady=4)
+                if masked:
+                    key_entry = entry
+
+            def toggle_key() -> None:
+                if key_entry is not None:
+                    key_entry.configure(show="" if show_key_var.get() else "•")
+
+            ttk.Checkbutton(
+                frm, text="Show", variable=show_key_var, command=toggle_key
+            ).grid(row=1, column=2, padx=(6, 0))
+
+            ttk.Label(
+                frm,
+                text="Client Filter: blank = all apps, or e.g. 'Moonfin' to only scrobble Moonfin.",
+                foreground="#666",
+            ).grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+            msg_lbl = ttk.Label(frm, textvariable=msg_var, foreground="#444")
+            msg_lbl.grid(
+                row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 4)
+            )
+
+            def on_test() -> None:
+                u = url_var.get().strip()
+                k = key_var.get().strip()
+                if not u or not k:
+                    msg_lbl.configure(foreground="#b00020")
+                    msg_var.set("Enter Jellyfin Server URL and API Key first.")
+                    return
+                try:
+                    sessions = fetch_sessions(u, k)
+                    msg_lbl.configure(foreground="#1b5e20")
+                    msg_var.set(f"Connected ({len(sessions)} active server session(s)).")
+                except Exception as exc:  # noqa: BLE001
+                    msg_lbl.configure(foreground="#b00020")
+                    msg_var.set(_clamp(f"Connection failed: {exc}", 90))
+
+            def on_save() -> None:
+                try:
+                    raw_poll = int(poll_var.get().strip() or "10")
+                    if not (2 <= raw_poll <= 60):
+                        raise ValueError
+                    poll_val = str(raw_poll)
+                except ValueError:
+                    msg_lbl.configure(foreground="#b00020")
+                    msg_var.set("Poll Interval must be a number between 2 and 60.")
+                    return
+
+                new_cfg = build_config(
+                    {
+                        **cfg,
+                        "JELLYFIN_URL": url_var.get().strip(),
+                        "JELLYFIN_API_KEY": key_var.get().strip(),
+                        "JELLYFIN_USERNAME": user_var.get().strip(),
+                        "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
+                        "POLL_INTERVAL_SECONDS": poll_val,
+                    }
+                )
+                save_dotenv(config_path, new_cfg)
+                service.reload_config(new_cfg)
+                root.destroy()
+
+            btns = ttk.Frame(frm)
+            btns.grid(
+                row=len(rows) + 2, column=0, columnspan=3, sticky="e", pady=(8, 0)
+            )
+            ttk.Button(btns, text="Test Connection", command=on_test).pack(
+                side="left", padx=(0, 8)
+            )
+            ttk.Button(btns, text="Save", command=on_save).pack(side="left", padx=(0, 6))
+            ttk.Button(btns, text="Cancel", command=root.destroy).pack(side="left")
+
+            root.update_idletasks()
+            x = (root.winfo_screenwidth() - root.winfo_width()) // 2
+            y = (root.winfo_screenheight() - root.winfo_height()) // 2
+            root.geometry(f"+{x}+{y}")
+            root.lift()
+            root.attributes("-topmost", True)
+            root.after(150, lambda: root.attributes("-topmost", False))
+            root.mainloop()
+        finally:
+            with _settings_lock:
+                _settings_open = False
+
+    threading.Thread(target=_ui, daemon=True).start()
+
+
+# --- Windows Native Tray (pure stdlib ctypes) ---
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    WM_APP = 0x8000
+    WM_TRAYICON = WM_APP + 1
+    WM_UPDATE_TRAY = WM_APP + 2
+    WM_COMMAND = 0x0111
+    WM_DESTROY = 0x0002
+    WM_RBUTTONUP = 0x0205
+    WM_LBUTTONUP = 0x0202
+
+    NIM_ADD = 0x00000000
+    NIM_MODIFY = 0x00000001
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x00000010
+    LR_DEFAULTSIZE = 0x00000040
+
+    MF_STRING = 0x00000000
+    MF_GRAYED = 0x00000001
+    MF_SEPARATOR = 0x00000800
+    TPM_RIGHTBUTTON = 0x0002
+
+    ID_START = 1001
+    ID_PAUSE = 1002
+    ID_STOP = 1003
+    ID_MEDIA_PLAYPAUSE = 1004
+    ID_SETTINGS = 1005
+
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(
+        LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    )
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", GUID),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    def _setup_win32():
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HINSTANCE,
+            wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
+        user32.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [
+            wintypes.HMENU,
+            wintypes.UINT,
+            ctypes.c_size_t,
+            wintypes.LPCWSTR,
+        ]
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            ctypes.c_void_p,
+        ]
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        shell32.Shell_NotifyIconW.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(NOTIFYICONDATAW),
+        ]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        kernel32.CreateMutexW.argtypes = [
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        return user32, shell32, kernel32
+
+    def acquire_single_instance_mutex() -> Any:
+        _, _, kernel32 = _setup_win32()
+        handle = kernel32.CreateMutexW(
+            None, False, "Local\\MoonfinDiscordRPC_SingleInstance"
+        )
+        if ctypes.get_last_error() == 183 or kernel32.GetLastError() == 183:
+            return None
+        return handle
+
+    def run_windows_tray(
+        cfg: dict[str, str], config_path: Path, asset_dir: Path
+    ) -> int:
+        mutex = acquire_single_instance_mutex()
+        if mutex is None:
+            return 0
+
+        user32, shell32, kernel32 = _setup_win32()
+        hinstance = kernel32.GetModuleHandleW(None)
+        wm_taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+
+        def load_icon(filename: str) -> wintypes.HICON:
+            path = asset_dir / filename
+            if path.exists():
+                icon = user32.LoadImageW(
+                    None, str(path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+                )
+                if icon:
+                    return icon
+            return user32.LoadImageW(
+                None,
+                ctypes.cast(32512, wintypes.LPCWSTR),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE,
+            )
+
+        icon_active = load_icon("moonfin.ico")
+        icon_paused = load_icon("moonfin_paused.ico") or icon_active
+        hwnd_box: list[wintypes.HWND | None] = [None]
+
+        def notify_ui() -> None:
+            hwnd = hwnd_box[0]
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_UPDATE_TRAY, 0, 0)
+
+        service = RPCService(cfg, on_status=notify_ui)
+
+        def make_nid(hwnd: wintypes.HWND) -> NOTIFYICONDATAW:
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = WM_TRAYICON
+            nid.hIcon = icon_paused if service.is_paused else icon_active
+            nid.szTip = _clamp(f"Moonfin Discord RPC — {service.status}", 127)
+            return nid
+
+        def show_menu(hwnd: wintypes.HWND) -> None:
+            menu = user32.CreatePopupMenu()
+            status_label = _clamp(f"Moonfin: {service.status}", 64)
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_label)
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+
+            can_ctrl, media_paused = service.media_control_state
+            if can_ctrl:
+                media_label = "Resume Media" if media_paused else "Pause Media"
+                user32.AppendMenuW(menu, MF_STRING, ID_MEDIA_PLAYPAUSE, media_label)
+            else:
+                user32.AppendMenuW(
+                    menu, MF_STRING | MF_GRAYED, ID_MEDIA_PLAYPAUSE, "Play / Pause Media"
+                )
+
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            start_flags = MF_STRING if service.is_paused else (MF_STRING | MF_GRAYED)
+            pause_flags = (MF_STRING | MF_GRAYED) if service.is_paused else MF_STRING
+            user32.AppendMenuW(menu, start_flags, ID_START, "Enable Discord RPC")
+            user32.AppendMenuW(menu, pause_flags, ID_PAUSE, "Disable Discord RPC")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, ID_SETTINGS, "Settings…")
+            user32.AppendMenuW(menu, MF_STRING, ID_STOP, "Quit")
+
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)
+            user32.TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None)
+            user32.PostMessageW(hwnd, 0, 0, 0)
+            user32.DestroyMenu(menu)
+
+        def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_TRAYICON and lparam in (WM_RBUTTONUP, WM_LBUTTONUP):
+                show_menu(hwnd)
+                return 0
+            if msg == WM_UPDATE_TRAY:
+                nid = make_nid(hwnd)
+                shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                return 0
+            if msg == wm_taskbar_created:
+                nid = make_nid(hwnd)
+                shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+                return 0
+            if msg == WM_COMMAND:
+                cmd = wparam & 0xFFFF
+                if cmd == ID_MEDIA_PLAYPAUSE:
+                    service.toggle_media_playback()
+                elif cmd == ID_START:
+                    service.start()
+                elif cmd == ID_PAUSE:
+                    service.pause()
+                elif cmd == ID_SETTINGS:
+                    open_settings_dialog(config_path, asset_dir, service)
+                elif cmd == ID_STOP:
+                    user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                nid = make_nid(hwnd)
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+                service.stop()
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        wnd_proc_ref = WNDPROC(wnd_proc)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = wnd_proc_ref
+        wc.hInstance = hinstance
+        wc.lpszClassName = "MoonfinDiscordRPCTrayWindow"
+        user32.RegisterClassW(ctypes.byref(wc))
+
+        hwnd = user32.CreateWindowExW(
+            0,
+            wc.lpszClassName,
+            "Moonfin Discord RPC",
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        hwnd_box[0] = hwnd
+
+        nid = make_nid(hwnd)
+        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        service.start()
+
+        if not is_config_complete(cfg):
+            open_settings_dialog(config_path, asset_dir, service)
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if icon_active:
+            user32.DestroyIcon(icon_active)
+        if icon_paused and icon_paused != icon_active:
+            user32.DestroyIcon(icon_paused)
+        return 0
+
+
+# --- macOS & Linux Tray (pystray + Pillow) ---
+
+
+def run_pystray(cfg: dict[str, str], config_path: Path, asset_dir: Path) -> int:
+    try:
+        import pystray
+        from PIL import Image
+    except ImportError:
+        print(
+            "pystray and pillow are required for the macOS/Linux tray icon. "
+            "Install them with `pip install pystray pillow` or run with `--no-tray`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    img_active = Image.open(asset_dir / "moonfin.png")
+    img_paused = (
+        Image.open(asset_dir / "moonfin_paused.png")
+        if (asset_dir / "moonfin_paused.png").exists()
+        else img_active
+    )
+
+    icon_box: list[Any] = [None]
+
+    def notify_ui() -> None:
+        ic = icon_box[0]
+        if ic is not None:
+            ic.icon = img_paused if service.is_paused else img_active
+            ic.title = _clamp(f"Moonfin Discord RPC — {service.status}", 127)
+            ic.update_menu()
+
+    service = RPCService(cfg, on_status=notify_ui)
+
+    def media_label(_item: Any) -> str:
+        can_ctrl, media_paused = service.media_control_state
+        if not can_ctrl:
+            return "Play / Pause Media"
+        return "Resume Media" if media_paused else "Pause Media"
+
+    def on_quit(ic: Any, _item: Any) -> None:
+        service.stop()
+        ic.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem(
+            lambda _i: _clamp(f"Moonfin: {service.status}", 64), None, enabled=False
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            media_label,
+            lambda _ic, _i: service.toggle_media_playback(),
+            enabled=lambda _i: service.media_control_state[0],
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Enable Discord RPC",
+            lambda _ic, _i: service.start(),
+            enabled=lambda _i: service.is_paused,
+        ),
+        pystray.MenuItem(
+            "Disable Discord RPC",
+            lambda _ic, _i: service.pause(),
+            enabled=lambda _i: not service.is_paused,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Settings…",
+            lambda _ic, _i: open_settings_dialog(config_path, asset_dir, service),
+        ),
+        pystray.MenuItem("Quit", on_quit),
+    )
+
+    icon = pystray.Icon(
+        "MoonfinDiscordRPC", img_active, "Moonfin Discord RPC", menu=menu
+    )
+    icon_box[0] = icon
+
+    def setup(ic: Any) -> None:
+        ic.visible = True
+        service.start()
+        if not is_config_complete(cfg):
+            open_settings_dialog(config_path, asset_dir, service)
+
+    icon.run(setup=setup)
+    return 0
+
+
+def run_self_tests() -> None:
+    ep_session = {
+        "UserName": "Matthew",
+        "Client": "Moonfin",
+        "NowPlayingItem": {
+            "Id": "ep123",
+            "SeriesId": "ser456",
+            "Type": "Episode",
+            "Name": "Why Did You Have to Ruin Everything?",
+            "SeriesName": "Sweetpea",
+            "ParentIndexNumber": 2,
+            "IndexNumber": 1,
+            "RunTimeTicks": 3096 * TICKS_PER_SECOND,
+            "ImageTags": {"Primary": "abc"},
+        },
+        "PlayState": {
+            "IsPaused": False,
+            "PositionTicks": 793 * TICKS_PER_SECOND,
+        },
+    }
+    act, meta1 = build_activity(
+        ep_session, "https://jellyfin.example.com", "moonfin", now=10_000.0
+    )
+    assert act["type"] == 3
+    assert act["details"] == "Why Did You Have to Ruin Everything?"
+    assert act["state"] == "Sweetpea • S2E1"
+    assert act["assets"]["small_image"] == "moonfin"
+    assert act["timestamps"] == {"start": 9207, "end": 12303}
+
+    _, meta_same = build_activity(
+        ep_session, "https://jellyfin.example.com", "moonfin", now=10_001.0
+    )
+    assert not needs_update(meta1, meta_same)
+    _, meta_seek = build_activity(
+        ep_session, "https://jellyfin.example.com", "moonfin", now=10_020.0
+    )
+    assert needs_update(meta1, meta_seek)
+
+    paused_session = {
+        **ep_session,
+        "PlayState": {"IsPaused": True, "PositionTicks": 793 * TICKS_PER_SECOND},
+    }
+    act_p, _ = build_activity(
+        paused_session, "https://jellyfin.example.com", "moonfin", now=10_000.0
+    )
+    assert "timestamps" not in act_p
+    assert pick_user_session([paused_session, ep_session], "matthew") is ep_session
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "config.env"
+        cfg = build_config(
+            {
+                "JELLYFIN_URL": "https://jellyfin.example.com",
+                "JELLYFIN_API_KEY": "secret123",
+                "JELLYFIN_USERNAME": "Alex",
+            }
+        )
+        assert cfg["DISCORD_CLIENT_ID"] == DEFAULT_DISCORD_CLIENT_ID
+        assert is_config_complete(cfg)
+        save_dotenv(p, cfg)
+        assert build_config(load_dotenv(p)) == cfg
+
+    assert len(_unix_ipc_candidates()) >= PIPE_COUNT
+    asset_dir = get_asset_dir()
+    assert (asset_dir / "moonfin.ico").exists()
+    assert (asset_dir / "moonfin.png").exists()
+    print("All self-tests passed.")
+
+
+def main() -> int:
+    if "--test" in sys.argv:
+        run_self_tests()
+        return 0
+
+    asset_dir = get_asset_dir()
+    config_path = get_config_path()
+    cfg = build_config(load_dotenv(config_path))
+
+    if "--no-tray" in sys.argv:
+        if not is_config_complete(cfg):
+            print(
+                f"Missing required settings in {config_path} "
+                "(JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_USERNAME).",
+                file=sys.stderr,
+            )
+            return 1
+        svc = RPCService(cfg)
+        svc.start()
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            svc.stop()
+        return 0
+
+    if IS_WINDOWS:
+        return run_windows_tray(cfg, config_path, asset_dir)
+    return run_pystray(cfg, config_path, asset_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
