@@ -87,6 +87,7 @@ To activate the connection, you need three details from your Jellyfin server:
    - **Jellyfin Username:** Your Jellyfin account username (so only *your* playback is scrobbled).
    - **Client Filter (optional):** Leave blank to scrobble all Jellyfin apps, or enter `Moonfin` to scrobble Moonfin clients only.
    - **Poll Interval (2–60 seconds):** How often to check Jellyfin for playback changes (default `10` seconds).
+   - **Proxy artwork via Litterbox (optional, off by default):** Enable this if your Jellyfin server is LAN-only or behind a firewall/GeoIP block that Discord's image proxy cannot reach. When enabled, the app uploads a temporary (12-hour) thumbnail to `litterbox.catbox.moe` so movie posters and episode thumbnails display reliably on Discord.
 4. Click **Test Connection** to verify the connection, then click **Save**.
 
 Settings are saved locally in your OS user configuration folder:

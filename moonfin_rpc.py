@@ -37,7 +37,11 @@ ENV_KEYS = (
     "DISCORD_SMALL_IMAGE_KEY",
     "POLL_INTERVAL_SECONDS",
     "PAUSE_TIMEOUT_SECONDS",
+    "UPLOAD_ARTWORK",
 )
+
+LITTERBOX_API_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
+LITTERBOX_CACHE_TTL_SEC = 10 * 3600  # Refresh before 12h expiry
 
 
 def get_asset_dir() -> Path:
@@ -119,6 +123,12 @@ def build_config(raw_cfg: dict[str, str]) -> dict[str, str]:
         "PAUSE_TIMEOUT_SECONDS": (
             raw_cfg.get("PAUSE_TIMEOUT_SECONDS") or "0"
         ).strip(),
+        "UPLOAD_ARTWORK": (
+            "true"
+            if (raw_cfg.get("UPLOAD_ARTWORK") or "").strip().lower()
+            in ("1", "true", "yes", "on")
+            else "false"
+        ),
     }
 
 
@@ -311,6 +321,60 @@ def send_playstate_command(
         return False
 
 
+def upload_poster_to_litterbox(
+    jellyfin_url: str, api_key: str, image_id: str
+) -> str | None:
+    """Download a Jellyfin thumbnail locally and upload to Litterbox (12h TTL)."""
+    img_url = (
+        f"{jellyfin_url.rstrip('/')}/Items/{image_id}/Images/Primary"
+        "?maxWidth=512&format=jpg&quality=85"
+    )
+    try:
+        req = urllib.request.Request(
+            img_url,
+            headers={
+                "X-Emby-Token": api_key,
+                "Authorization": f'MediaBrowser Token="{api_key}"',
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            img_bytes = resp.read()
+        if not img_bytes:
+            return None
+
+        boundary = "----MoonfinBoundary" + uuid.uuid4().hex
+        parts = [
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{val}\r\n"
+            ).encode("utf-8")
+            for name, val in (("reqtype", "fileupload"), ("time", "12h"))
+        ]
+        parts.append(
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; '
+                f'name="fileToUpload"; filename="poster.jpg"\r\n'
+                f"Content-Type: image/jpeg\r\n\r\n"
+            ).encode("utf-8")
+            + img_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        upload_req = urllib.request.Request(
+            LITTERBOX_API_URL,
+            data=b"".join(parts),
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "MoonfinDiscordRPC/1.0",
+            },
+        )
+        with urllib.request.urlopen(upload_req, timeout=10) as resp:
+            pub_url = resp.read().decode("utf-8").strip()
+        return pub_url if pub_url.startswith("https://") else None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+
+
 def pick_user_session(
     sessions: list[dict[str, Any]],
     username: str,
@@ -345,6 +409,7 @@ def build_activity(
     jellyfin_url: str,
     small_image_key: str = DEFAULT_SMALL_IMAGE_KEY,
     now: float | None = None,
+    large_image_override: str | None = None,
 ) -> tuple[dict[str, Any], tuple[Any, ...]]:
     """Build Discord activity dict and a comparison fingerprint."""
     now = time.time() if now is None else now
@@ -401,7 +466,8 @@ def build_activity(
         state = state.ljust(2)
 
     assets: dict[str, str] = {
-        "large_image": f"{base_url}/Items/{image_id}/Images/Primary?maxWidth=512",
+        "large_image": large_image_override
+        or f"{base_url}/Items/{image_id}/Images/Primary?maxWidth=512",
         "large_text": _clamp(large_text),
         "small_image": small_image_key,
         "small_text": "Paused • Moonfin" if is_paused else "Moonfin",
@@ -563,6 +629,7 @@ class RPCService:
         last_meta: tuple[Any, ...] | None = None
         paused_since: float | None = None
         active_on_discord = False
+        artwork_cache: dict[str, tuple[str, float]] = {}
 
         try:
             while not self._stop_event.is_set():
@@ -574,6 +641,7 @@ class RPCService:
                         cfg = dict(self._cfg)
                         self._config_dirty = False
                 if dirty:
+                    artwork_cache.clear()
                     if active_on_discord:
                         rpc.set_activity(None)
                         active_on_discord = False
@@ -669,6 +737,19 @@ class RPCService:
                         activity, curr_meta = build_activity(
                             session, jf_url, small_image, now=now
                         )
+                        if cfg.get("UPLOAD_ARTWORK") == "true":
+                            image_id = curr_meta[0][4]
+                            cached = artwork_cache.get(image_id)
+                            if cached and (now - cached[1]) < LITTERBOX_CACHE_TTL_SEC:
+                                pub_url = cached[0]
+                            else:
+                                pub_url = upload_poster_to_litterbox(
+                                    jf_url, api_key, image_id
+                                )
+                                if pub_url:
+                                    artwork_cache[image_id] = (pub_url, now)
+                            if pub_url:
+                                activity["assets"]["large_image"] = pub_url
                         label = activity.get("state") or activity["details"]
                         verb = "Listening" if activity["type"] == 2 else "Watching"
                         if not active_on_discord or needs_update(last_meta, curr_meta):
@@ -743,6 +824,9 @@ def open_settings_dialog(
             user_var = tk.StringVar(value=cfg.get("JELLYFIN_USERNAME", ""))
             filter_var = tk.StringVar(value=cfg.get("JELLYFIN_CLIENT_FILTER", ""))
             poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
+            upload_art_var = tk.BooleanVar(
+                value=cfg.get("UPLOAD_ARTWORK", "false") == "true"
+            )
             show_key_var = tk.BooleanVar(value=False)
             msg_var = tk.StringVar(value="")
 
@@ -779,9 +863,15 @@ def open_settings_dialog(
                 foreground="#666",
             ).grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(2, 0))
 
+            ttk.Checkbutton(
+                frm,
+                text="Proxy artwork via Litterbox (for LAN / firewalled servers)",
+                variable=upload_art_var,
+            ).grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
             msg_lbl = ttk.Label(frm, textvariable=msg_var, foreground="#444")
             msg_lbl.grid(
-                row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 4)
+                row=len(rows) + 2, column=0, columnspan=3, sticky="w", pady=(8, 4)
             )
 
             def on_test() -> None:
@@ -818,6 +908,7 @@ def open_settings_dialog(
                         "JELLYFIN_USERNAME": user_var.get().strip(),
                         "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
                         "POLL_INTERVAL_SECONDS": poll_val,
+                        "UPLOAD_ARTWORK": "true" if upload_art_var.get() else "false",
                     }
                 )
                 save_dotenv(config_path, new_cfg)
@@ -826,7 +917,7 @@ def open_settings_dialog(
 
             btns = ttk.Frame(frm)
             btns.grid(
-                row=len(rows) + 2, column=0, columnspan=3, sticky="e", pady=(8, 0)
+                row=len(rows) + 3, column=0, columnspan=3, sticky="e", pady=(8, 0)
             )
             ttk.Button(btns, text="Test Connection", command=on_test).pack(
                 side="left", padx=(0, 8)
@@ -1332,9 +1423,15 @@ def run_self_tests() -> None:
             }
         )
         assert cfg["DISCORD_CLIENT_ID"] == DEFAULT_DISCORD_CLIENT_ID
+        assert cfg["UPLOAD_ARTWORK"] == "false"
         assert is_config_complete(cfg)
         save_dotenv(p, cfg)
         assert build_config(load_dotenv(p)) == cfg
+
+        cfg_up = build_config({**cfg, "UPLOAD_ARTWORK": "true"})
+        assert cfg_up["UPLOAD_ARTWORK"] == "true"
+        save_dotenv(p, cfg_up)
+        assert build_config(load_dotenv(p)) == cfg_up
 
     assert len(_unix_ipc_candidates()) >= PIPE_COUNT
     asset_dir = get_asset_dir()
