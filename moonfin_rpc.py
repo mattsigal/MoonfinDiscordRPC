@@ -7,6 +7,7 @@ with a system tray icon, remote Play/Pause media control, and Settings UI.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -371,7 +372,7 @@ def upload_poster_to_litterbox(
         with urllib.request.urlopen(upload_req, timeout=10) as resp:
             pub_url = resp.read().decode("utf-8").strip()
         return pub_url if pub_url.startswith("https://") else None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         return None
 
 
@@ -750,7 +751,18 @@ class RPCService:
                                     artwork_cache[image_id] = (pub_url, now)
                             if pub_url:
                                 activity["assets"]["large_image"] = pub_url
-                        label = activity.get("state") or activity["details"]
+                        # Include resolved large_image in fingerprint so a retry
+                        # after a transient Litterbox failure pushes the poster.
+                        curr_meta = (
+                            curr_meta[0] + (activity["assets"]["large_image"],),
+                            curr_meta[1],
+                        )
+                        item_type = (session.get("NowPlayingItem") or {}).get("Type")
+                        label = (
+                            activity.get("state") or activity["details"]
+                            if item_type == "Episode"
+                            else activity["details"]
+                        )
                         verb = "Listening" if activity["type"] == 2 else "Watching"
                         if not active_on_discord or needs_update(last_meta, curr_meta):
                             if rpc.set_activity(activity):
@@ -765,6 +777,7 @@ class RPCService:
                             self._set_status(f"{verb}: {label}")
                 except (
                     urllib.error.URLError,
+                    http.client.HTTPException,
                     TimeoutError,
                     json.JSONDecodeError,
                     OSError,
@@ -1174,7 +1187,7 @@ if IS_WINDOWS:
 
         def show_menu(hwnd: wintypes.HWND) -> None:
             menu = user32.CreatePopupMenu()
-            status_label = _clamp(f"Moonfin: {service.status}", 64)
+            status_label = _clamp(f"Moonfin: {service.status}", 64).replace("&", "&&")
             user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_label)
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
 
