@@ -41,7 +41,7 @@ Moonfin Discord Now Playing view:
 
 Download the latest release for your OS from the **Releases** page:
 
-- **Windows:** `MoonfinDiscordRPC-Windows-x64.exe`
+- **Windows:** `MoonfinDiscordRPC-Windows-x64.zip` (unzip and run `MoonfinDiscordRPC.exe` inside the extracted folder)
 - **macOS:** `MoonfinDiscordRPC-macOS.zip` (unzip and move `MoonfinDiscordRPC.app` to Applications)
 - **Linux:** `MoonfinDiscordRPC-Linux-x64` (`chmod +x MoonfinDiscordRPC-Linux-x64`)
 
@@ -98,7 +98,7 @@ Settings are saved locally in your OS user configuration folder:
 
 ## Running at Startup
 
-- **Windows:** Press `Win + R`, type `shell:startup`, and place a shortcut to `MoonfinDiscordRPC-Windows-x64.exe` inside.
+- **Windows:** Press `Win + R`, type `shell:startup`, and place a shortcut to `MoonfinDiscordRPC.exe` inside.
 - **macOS:** Go to **System Settings → General → Login Items** and add `MoonfinDiscordRPC.app`.
 - **Linux:** Add a `.desktop` entry in `~/.config/autostart/` pointing to `MoonfinDiscordRPC-Linux-x64`.
 

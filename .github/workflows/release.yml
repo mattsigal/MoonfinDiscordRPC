@@ -47,10 +47,12 @@ jobs:
       - name: Build Windows binary
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --onefile --noconsole --name MoonfinDiscordRPC-Windows-x64 `
+          pyinstaller --onedir --noconsole --name MoonfinDiscordRPC `
             --icon assets/moonfin.ico `
+            --version-file version_info.txt `
             --add-data "assets;assets" `
             moonfin_rpc.py
+          Compress-Archive -Path dist/MoonfinDiscordRPC -DestinationPath dist/MoonfinDiscordRPC-Windows-x64.zip -Force
 
       - name: Build macOS app bundle
         if: runner.os == 'macOS'
@@ -73,7 +75,7 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            dist/MoonfinDiscordRPC-Windows-x64.exe
+            dist/MoonfinDiscordRPC-Windows-x64.zip
             dist/MoonfinDiscordRPC-macOS.zip
             dist/MoonfinDiscordRPC-Linux-x64
 
