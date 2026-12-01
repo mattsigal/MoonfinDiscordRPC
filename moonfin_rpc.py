@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,9 +28,41 @@ from typing import Any
 TICKS_PER_SECOND = 10_000_000
 PIPE_COUNT = 10
 SEEK_DRIFT_THRESHOLD_SEC = 5
+APP_VERSION = "1.0.4"
 DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
 DEFAULT_SMALL_IMAGE_KEY = "moonfin"
 IS_WINDOWS = sys.platform == "win32"
+
+log = logging.getLogger("MoonfinDiscordRPC")
+
+
+def setup_logging(log_path: Path) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log.setLevel(logging.INFO)
+    if log.handlers:
+        return
+    handler = RotatingFileHandler(
+        log_path, maxBytes=256 * 1024, backupCount=1, encoding="utf-8"
+    )
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
+    log.addHandler(handler)
+
+
+def open_log_file(log_path: Path) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if not log_path.exists():
+        log_path.touch()
+    try:
+        if IS_WINDOWS:
+            os.startfile(str(log_path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(log_path)])
+        else:
+            subprocess.Popen(["xdg-open", str(log_path)])
+    except OSError as exc:
+        log.warning("Failed to open log file %s: %s", log_path, exc)
 
 ENV_KEYS = (
     "DISCORD_CLIENT_ID",
@@ -280,9 +315,12 @@ class DiscordIPC:
                     "nonce": str(uuid.uuid4()),
                 },
             )
-            self._recv()
+            _, resp = self._recv()
+            if resp.get("evt") == "ERROR":
+                log.warning("Discord SET_ACTIVITY error: %s", resp.get("data"))
             return True
-        except OSError:
+        except OSError as exc:
+            log.warning("Discord IPC send failed: %s", exc)
             self.close()
             return False
 
@@ -371,8 +409,13 @@ def upload_poster_to_litterbox(
         )
         with urllib.request.urlopen(upload_req, timeout=10) as resp:
             pub_url = resp.read().decode("utf-8").strip()
-        return pub_url if pub_url.startswith("https://") else None
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+        if pub_url.startswith("https://"):
+            log.info("Litterbox uploaded %s -> %s (%d bytes)", image_id, pub_url, len(img_bytes))
+            return pub_url
+        log.warning("Litterbox unexpected response for %s: %r", image_id, pub_url[:120])
+        return None
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        log.warning("Litterbox upload failed for %s: %s", image_id, exc)
         return None
 
 
@@ -439,7 +482,9 @@ def build_activity(
             ep_code = f"E{ep}"
         state = " • ".join(p for p in (series, ep_code) if p) or "TV Show"
         large_text = series or name
-        if not (item.get("ImageTags") or {}).get("Primary") and item.get("SeriesId"):
+        # Prefer the Series poster over per-episode thumbnails to avoid spoilers
+        # and reuse one cached artwork upload across all episodes of a show.
+        if item.get("SeriesId"):
             image_id = item["SeriesId"]
     elif item_type == "Movie":
         year = item.get("ProductionYear")
@@ -768,6 +813,12 @@ class RPCService:
                             if rpc.set_activity(activity):
                                 active_on_discord = True
                                 last_meta = curr_meta
+                                log.info(
+                                    "Presence updated: %s: %s | image=%s",
+                                    verb,
+                                    label,
+                                    activity["assets"]["large_image"],
+                                )
                                 self._set_status(f"{verb}: {label}")
                             else:
                                 active_on_discord = False
@@ -781,7 +832,8 @@ class RPCService:
                     TimeoutError,
                     json.JSONDecodeError,
                     OSError,
-                ):
+                ) as exc:
+                    log.warning("Poll error: %s", exc)
                     self._set_status("Reconnecting…")
 
                 self._wake_event.wait(poll_sec)
@@ -988,6 +1040,7 @@ if IS_WINDOWS:
     ID_STOP = 1003
     ID_MEDIA_PLAYPAUSE = 1004
     ID_SETTINGS = 1005
+    ID_OPEN_LOG = 1006
 
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(
@@ -1207,6 +1260,7 @@ if IS_WINDOWS:
             user32.AppendMenuW(menu, pause_flags, ID_PAUSE, "Disable Discord RPC")
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, ID_SETTINGS, "Settings…")
+            user32.AppendMenuW(menu, MF_STRING, ID_OPEN_LOG, "Open Log")
             user32.AppendMenuW(menu, MF_STRING, ID_STOP, "Quit")
 
             pt = wintypes.POINT()
@@ -1238,6 +1292,8 @@ if IS_WINDOWS:
                     service.pause()
                 elif cmd == ID_SETTINGS:
                     open_settings_dialog(config_path, asset_dir, service)
+                elif cmd == ID_OPEN_LOG:
+                    open_log_file(config_path.with_name("moonfin_rpc.log"))
                 elif cmd == ID_STOP:
                     user32.DestroyWindow(hwnd)
                 return 0
@@ -1360,6 +1416,10 @@ def run_pystray(cfg: dict[str, str], config_path: Path, asset_dir: Path) -> int:
             "Settings…",
             lambda _ic, _i: open_settings_dialog(config_path, asset_dir, service),
         ),
+        pystray.MenuItem(
+            "Open Log",
+            lambda _ic, _i: open_log_file(config_path.with_name("moonfin_rpc.log")),
+        ),
         pystray.MenuItem("Quit", on_quit),
     )
 
@@ -1405,6 +1465,9 @@ def run_self_tests() -> None:
     assert act["details"] == "Why Did You Have to Ruin Everything?"
     assert act["state"] == "Sweetpea • S2E1"
     assert act["assets"]["small_image"] == "moonfin"
+    assert act["assets"]["large_image"] == (
+        "https://jellyfin.example.com/Items/ser456/Images/Primary?maxWidth=512"
+    )
     assert act["timestamps"] == {"start": 9207, "end": 12303}
 
     _, meta_same = build_activity(
@@ -1460,6 +1523,8 @@ def main() -> int:
 
     asset_dir = get_asset_dir()
     config_path = get_config_path()
+    setup_logging(config_path.with_name("moonfin_rpc.log"))
+    log.info("Starting Moonfin Discord RPC v%s (config=%s)", APP_VERSION, config_path)
     cfg = build_config(load_dotenv(config_path))
 
     if "--no-tray" in sys.argv:
