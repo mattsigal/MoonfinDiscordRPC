@@ -28,7 +28,7 @@ from typing import Any
 TICKS_PER_SECOND = 10_000_000
 PIPE_COUNT = 10
 SEEK_DRIFT_THRESHOLD_SEC = 5
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
 DEFAULT_SMALL_IMAGE_KEY = "moonfin"
 IS_WINDOWS = sys.platform == "win32"
@@ -77,7 +77,26 @@ ENV_KEYS = (
 )
 
 LITTERBOX_API_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
+UGUU_API_URL = "https://uguu.se/upload"
 LITTERBOX_CACHE_TTL_SEC = 10 * 3600  # Refresh before 12h expiry
+UGUU_CACHE_TTL_SEC = int(2.5 * 3600)  # Refresh before 3h expiry
+UPLOAD_RETRY_BACKOFF_SEC = 60
+NETWORK_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    OSError,
+)
+
+
+def _safe_int(value: str | None, default: int, name: str) -> int:
+    if not value or not value.strip():
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        log.warning("Invalid %s=%r in config; using default %d", name, value, default)
+        return default
 
 
 def get_asset_dir() -> Path:
@@ -131,6 +150,8 @@ def save_dotenv(path: Path, cfg: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{k}={cfg.get(k, '').strip()}" for k in ENV_KEYS]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if not IS_WINDOWS:
+        os.chmod(path, 0o600)
 
 
 def build_config(raw_cfg: dict[str, str]) -> dict[str, str]:
@@ -356,14 +377,97 @@ def send_playstate_command(
     try:
         with urllib.request.urlopen(req, timeout=5):
             return True
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except NETWORK_ERRORS as exc:
+        log.warning("Remote playstate command %s failed: %s", command, exc)
         return False
 
 
-def upload_poster_to_litterbox(
+def _build_multipart(
+    file_field: str,
+    filename: str,
+    data: bytes,
+    extra_fields: tuple[tuple[str, str], ...] = (),
+) -> tuple[bytes, str]:
+    boundary = "----MoonfinBoundary" + uuid.uuid4().hex
+    parts = [
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{val}\r\n"
+        ).encode("utf-8")
+        for name, val in extra_fields
+    ]
+    parts.append(
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; '
+            f'name="{file_field}"; filename="{filename}"\r\n'
+            f"Content-Type: image/jpeg\r\n\r\n"
+        ).encode("utf-8")
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _upload_to_uguu(img_bytes: bytes, image_id: str) -> tuple[str, int] | None:
+    body, content_type = _build_multipart("files[]", "poster.jpg", img_bytes)
+    req = urllib.request.Request(
+        UGUU_API_URL,
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "User-Agent": f"MoonfinDiscordRPC/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        files = payload.get("files") or []
+        pub_url = (files[0].get("url") or "").strip() if files else ""
+        if pub_url.startswith("https://"):
+            log.info("uguu.se uploaded %s -> %s (%d bytes)", image_id, pub_url, len(img_bytes))
+            return pub_url, UGUU_CACHE_TTL_SEC
+        log.warning("uguu.se unexpected response for %s: %r", image_id, payload)
+        return None
+    except (*NETWORK_ERRORS, json.JSONDecodeError) as exc:
+        log.warning("uguu.se upload failed for %s: %s", image_id, exc)
+        return None
+
+
+def _upload_to_litterbox(img_bytes: bytes, image_id: str) -> tuple[str, int] | None:
+    body, content_type = _build_multipart(
+        "fileToUpload",
+        "poster.jpg",
+        img_bytes,
+        extra_fields=(("reqtype", "fileupload"), ("time", "12h")),
+    )
+    req = urllib.request.Request(
+        LITTERBOX_API_URL,
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "User-Agent": f"MoonfinDiscordRPC/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            pub_url = resp.read().decode("utf-8").strip()
+        if pub_url.startswith("https://"):
+            log.info(
+                "Litterbox uploaded %s -> %s (%d bytes)", image_id, pub_url, len(img_bytes)
+            )
+            return pub_url, LITTERBOX_CACHE_TTL_SEC
+        log.warning("Litterbox unexpected response for %s: %r", image_id, pub_url[:120])
+        return None
+    except NETWORK_ERRORS as exc:
+        log.warning("Litterbox upload failed for %s: %s", image_id, exc)
+        return None
+
+
+def upload_poster_to_host(
     jellyfin_url: str, api_key: str, image_id: str
-) -> str | None:
-    """Download a Jellyfin thumbnail locally and upload to Litterbox (12h TTL)."""
+) -> tuple[str, int] | None:
+    """Download a Jellyfin thumbnail locally and upload to an ephemeral host (uguu.se -> Litterbox)."""
     img_url = (
         f"{jellyfin_url.rstrip('/')}/Items/{image_id}/Images/Primary"
         "?maxWidth=512&format=jpg&quality=85"
@@ -378,45 +482,15 @@ def upload_poster_to_litterbox(
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             img_bytes = resp.read()
-        if not img_bytes:
-            return None
+    except NETWORK_ERRORS as exc:
+        log.warning("Failed to download Jellyfin poster for %s: %s", image_id, exc)
+        return None
+    if not img_bytes:
+        return None
 
-        boundary = "----MoonfinBoundary" + uuid.uuid4().hex
-        parts = [
-            (
-                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{val}\r\n"
-            ).encode("utf-8")
-            for name, val in (("reqtype", "fileupload"), ("time", "12h"))
-        ]
-        parts.append(
-            (
-                f'--{boundary}\r\nContent-Disposition: form-data; '
-                f'name="fileToUpload"; filename="poster.jpg"\r\n'
-                f"Content-Type: image/jpeg\r\n\r\n"
-            ).encode("utf-8")
-            + img_bytes
-            + b"\r\n"
-        )
-        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-        upload_req = urllib.request.Request(
-            LITTERBOX_API_URL,
-            data=b"".join(parts),
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "MoonfinDiscordRPC/1.0",
-            },
-        )
-        with urllib.request.urlopen(upload_req, timeout=10) as resp:
-            pub_url = resp.read().decode("utf-8").strip()
-        if pub_url.startswith("https://"):
-            log.info("Litterbox uploaded %s -> %s (%d bytes)", image_id, pub_url, len(img_bytes))
-            return pub_url
-        log.warning("Litterbox unexpected response for %s: %r", image_id, pub_url[:120])
-        return None
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-        log.warning("Litterbox upload failed for %s: %s", image_id, exc)
-        return None
+    return _upload_to_uguu(img_bytes, image_id) or _upload_to_litterbox(
+        img_bytes, image_id
+    )
 
 
 def pick_user_session(
@@ -453,7 +527,6 @@ def build_activity(
     jellyfin_url: str,
     small_image_key: str = DEFAULT_SMALL_IMAGE_KEY,
     now: float | None = None,
-    large_image_override: str | None = None,
 ) -> tuple[dict[str, Any], tuple[Any, ...]]:
     """Build Discord activity dict and a comparison fingerprint."""
     now = time.time() if now is None else now
@@ -512,8 +585,7 @@ def build_activity(
         state = state.ljust(2)
 
     assets: dict[str, str] = {
-        "large_image": large_image_override
-        or f"{base_url}/Items/{image_id}/Images/Primary?maxWidth=512",
+        "large_image": f"{base_url}/Items/{image_id}/Images/Primary?maxWidth=512",
         "large_text": _clamp(large_text),
         "small_image": small_image_key,
         "small_text": "Paused • Moonfin" if is_paused else "Moonfin",
@@ -676,6 +748,15 @@ class RPCService:
         paused_since: float | None = None
         active_on_discord = False
         artwork_cache: dict[str, tuple[str, float]] = {}
+        upload_backoff: dict[str, float] = {}
+        last_poll_err: str | None = None
+
+        def clear_discord() -> None:
+            nonlocal active_on_discord, last_meta
+            if active_on_discord:
+                rpc.set_activity(None)
+                active_on_discord = False
+                last_meta = None
 
         try:
             while not self._stop_event.is_set():
@@ -688,23 +769,23 @@ class RPCService:
                         self._config_dirty = False
                 if dirty:
                     artwork_cache.clear()
-                    if active_on_discord:
-                        rpc.set_activity(None)
-                        active_on_discord = False
-                        last_meta = None
+                    upload_backoff.clear()
+                    clear_discord()
                     if rpc.client_id != cfg["DISCORD_CLIENT_ID"]:
                         rpc.close()
                         rpc = DiscordIPC(cfg["DISCORD_CLIENT_ID"])
 
-                poll_sec = min(60, max(2, int(cfg.get("POLL_INTERVAL_SECONDS") or "10")))
-                pause_timeout = int(cfg.get("PAUSE_TIMEOUT_SECONDS") or "0")
+                poll_sec = min(
+                    60,
+                    max(2, _safe_int(cfg.get("POLL_INTERVAL_SECONDS"), 10, "POLL_INTERVAL_SECONDS")),
+                )
+                pause_timeout = _safe_int(
+                    cfg.get("PAUSE_TIMEOUT_SECONDS"), 0, "PAUSE_TIMEOUT_SECONDS"
+                )
 
                 if not is_config_complete(cfg):
                     self._set_media_state(None, False, False)
-                    if active_on_discord:
-                        rpc.set_activity(None)
-                        active_on_discord = False
-                        last_meta = None
+                    clear_discord()
                     self._set_status("Not configured")
                     self._wake_event.wait(poll_sec)
                     continue
@@ -717,10 +798,7 @@ class RPCService:
 
                 if self.is_paused:
                     paused_since = None
-                    if active_on_discord:
-                        rpc.set_activity(None)
-                        active_on_discord = False
-                        last_meta = None
+                    clear_discord()
                     try:
                         sessions = fetch_sessions(jf_url, api_key)
                         s = pick_user_session(sessions, username, client_filter)
@@ -732,28 +810,23 @@ class RPCService:
                             )
                         else:
                             self._set_media_state(None, False, False)
-                    except (
-                        urllib.error.URLError,
-                        TimeoutError,
-                        json.JSONDecodeError,
-                        OSError,
-                    ):
+                    except (*NETWORK_ERRORS, json.JSONDecodeError):
                         pass
                     self._wake_event.wait(poll_sec)
                     continue
 
                 try:
                     sessions = fetch_sessions(jf_url, api_key)
+                    if last_poll_err is not None:
+                        log.info("Reconnected to Jellyfin server.")
+                        last_poll_err = None
                     session = pick_user_session(sessions, username, client_filter)
                     now = time.time()
 
                     if session is None:
                         paused_since = None
                         self._set_media_state(None, False, False)
-                        if active_on_discord:
-                            rpc.set_activity(None)
-                            active_on_discord = False
-                            last_meta = None
+                        clear_discord()
                         self._set_status("Idle")
                     else:
                         is_paused = bool(
@@ -770,10 +843,7 @@ class RPCService:
                                 pause_timeout >= 0
                                 and (now - paused_since) >= pause_timeout
                             ):
-                                if active_on_discord:
-                                    rpc.set_activity(None)
-                                    active_on_discord = False
-                                    last_meta = None
+                                clear_discord()
                                 self._set_status("Idle (Playback paused)")
                                 self._wake_event.wait(poll_sec)
                                 continue
@@ -786,18 +856,25 @@ class RPCService:
                         if cfg.get("UPLOAD_ARTWORK") == "true":
                             image_id = curr_meta[0][4]
                             cached = artwork_cache.get(image_id)
-                            if cached and (now - cached[1]) < LITTERBOX_CACHE_TTL_SEC:
+                            pub_url: str | None = None
+                            if cached and now < cached[1]:
                                 pub_url = cached[0]
-                            else:
-                                pub_url = upload_poster_to_litterbox(
+                            elif now >= upload_backoff.get(image_id, 0.0):
+                                uploaded = upload_poster_to_host(
                                     jf_url, api_key, image_id
                                 )
-                                if pub_url:
-                                    artwork_cache[image_id] = (pub_url, now)
+                                if uploaded:
+                                    pub_url, ttl_sec = uploaded
+                                    artwork_cache[image_id] = (pub_url, now + ttl_sec)
+                                    upload_backoff.pop(image_id, None)
+                                else:
+                                    upload_backoff[image_id] = (
+                                        now + UPLOAD_RETRY_BACKOFF_SEC
+                                    )
                             if pub_url:
                                 activity["assets"]["large_image"] = pub_url
                         # Include resolved large_image in fingerprint so a retry
-                        # after a transient Litterbox failure pushes the poster.
+                        # after a transient host failure pushes the poster.
                         curr_meta = (
                             curr_meta[0] + (activity["assets"]["large_image"],),
                             curr_meta[1],
@@ -826,20 +903,16 @@ class RPCService:
                                 self._set_status("Waiting for Discord")
                         else:
                             self._set_status(f"{verb}: {label}")
-                except (
-                    urllib.error.URLError,
-                    http.client.HTTPException,
-                    TimeoutError,
-                    json.JSONDecodeError,
-                    OSError,
-                ) as exc:
-                    log.warning("Poll error: %s", exc)
+                except (*NETWORK_ERRORS, json.JSONDecodeError) as exc:
+                    err_str = str(exc)
+                    if err_str != last_poll_err:
+                        log.warning("Poll error: %s", err_str)
+                        last_poll_err = err_str
                     self._set_status("Reconnecting…")
 
                 self._wake_event.wait(poll_sec)
         finally:
-            if active_on_discord:
-                rpc.set_activity(None)
+            clear_discord()
             rpc.close()
 
 
@@ -849,10 +922,147 @@ _settings_lock = threading.Lock()
 _settings_open = False
 
 
+def _run_settings_window(
+    config_path: Path, asset_dir: Path, service: RPCService | None = None
+) -> None:
+    """Display the Settings dialog synchronously on the calling thread."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    cfg = (
+        service.get_config()
+        if service is not None
+        else build_config(load_dotenv(config_path))
+    )
+    root = tk.Tk()
+    root.title("Moonfin Discord RPC — Settings")
+    root.resizable(False, False)
+
+    if IS_WINDOWS and (asset_dir / "moonfin.ico").exists():
+        try:
+            root.iconbitmap(str(asset_dir / "moonfin.ico"))
+        except tk.TclError:
+            pass
+    elif (asset_dir / "moonfin.png").exists():
+        try:
+            root.iconphoto(True, tk.PhotoImage(file=str(asset_dir / "moonfin.png")))
+        except tk.TclError:
+            pass
+
+    frm = ttk.Frame(root, padding=14)
+    frm.grid(sticky="nsew")
+
+    url_var = tk.StringVar(value=cfg.get("JELLYFIN_URL", ""))
+    key_var = tk.StringVar(value=cfg.get("JELLYFIN_API_KEY", ""))
+    user_var = tk.StringVar(value=cfg.get("JELLYFIN_USERNAME", ""))
+    filter_var = tk.StringVar(value=cfg.get("JELLYFIN_CLIENT_FILTER", ""))
+    poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
+    upload_art_var = tk.BooleanVar(value=cfg.get("UPLOAD_ARTWORK", "false") == "true")
+    show_key_var = tk.BooleanVar(value=False)
+    msg_var = tk.StringVar(value="")
+
+    rows = [
+        ("Jellyfin Server URL:", url_var, False),
+        ("Jellyfin API Key:", key_var, True),
+        ("Jellyfin Username:", user_var, False),
+        ("Client Filter (optional):", filter_var, False),
+        ("Poll Interval (2–60 seconds):", poll_var, False),
+    ]
+    key_entry: ttk.Entry | None = None
+    for r, (label, var, masked) in enumerate(rows):
+        ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
+        entry = ttk.Entry(frm, textvariable=var, width=40, show="•" if masked else "")
+        entry.grid(row=r, column=1, sticky="ew", pady=4)
+        if masked:
+            key_entry = entry
+
+    def toggle_key() -> None:
+        if key_entry is not None:
+            key_entry.configure(show="" if show_key_var.get() else "•")
+
+    ttk.Checkbutton(
+        frm, text="Show", variable=show_key_var, command=toggle_key
+    ).grid(row=1, column=2, padx=(6, 0))
+
+    ttk.Label(
+        frm,
+        text="Client Filter: blank = all apps, or e.g. 'Moonfin' to only scrobble Moonfin.",
+        foreground="#666",
+    ).grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+    ttk.Checkbutton(
+        frm,
+        text="Proxy artwork via temporary host (for LAN / firewalled servers)",
+        variable=upload_art_var,
+    ).grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+    msg_lbl = ttk.Label(frm, textvariable=msg_var, foreground="#444")
+    msg_lbl.grid(row=len(rows) + 2, column=0, columnspan=3, sticky="w", pady=(8, 4))
+
+    def on_test() -> None:
+        u = url_var.get().strip()
+        k = key_var.get().strip()
+        if not u or not k:
+            msg_lbl.configure(foreground="#b00020")
+            msg_var.set("Enter Jellyfin Server URL and API Key first.")
+            return
+        try:
+            sessions = fetch_sessions(u, k)
+            msg_lbl.configure(foreground="#1b5e20")
+            msg_var.set(f"Connected ({len(sessions)} active server session(s)).")
+        except Exception as exc:  # noqa: BLE001
+            msg_lbl.configure(foreground="#b00020")
+            msg_var.set(_clamp(f"Connection failed: {exc}", 90))
+
+    def on_save() -> None:
+        try:
+            raw_poll = int(poll_var.get().strip() or "10")
+            if not (2 <= raw_poll <= 60):
+                raise ValueError
+            poll_val = str(raw_poll)
+        except ValueError:
+            msg_lbl.configure(foreground="#b00020")
+            msg_var.set("Poll Interval must be a number between 2 and 60.")
+            return
+
+        new_cfg = build_config(
+            {
+                **cfg,
+                "JELLYFIN_URL": url_var.get().strip(),
+                "JELLYFIN_API_KEY": key_var.get().strip(),
+                "JELLYFIN_USERNAME": user_var.get().strip(),
+                "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
+                "POLL_INTERVAL_SECONDS": poll_val,
+                "UPLOAD_ARTWORK": "true" if upload_art_var.get() else "false",
+            }
+        )
+        save_dotenv(config_path, new_cfg)
+        if service is not None:
+            service.reload_config(new_cfg)
+        root.destroy()
+
+    btns = ttk.Frame(frm)
+    btns.grid(row=len(rows) + 3, column=0, columnspan=3, sticky="e", pady=(8, 0))
+    ttk.Button(btns, text="Test Connection", command=on_test).pack(
+        side="left", padx=(0, 8)
+    )
+    ttk.Button(btns, text="Save", command=on_save).pack(side="left", padx=(0, 6))
+    ttk.Button(btns, text="Cancel", command=root.destroy).pack(side="left")
+
+    root.update_idletasks()
+    x = (root.winfo_screenwidth() - root.winfo_width()) // 2
+    y = (root.winfo_screenheight() - root.winfo_height()) // 2
+    root.geometry(f"+{x}+{y}")
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(150, lambda: root.attributes("-topmost", False))
+    root.mainloop()
+
+
 def open_settings_dialog(
     config_path: Path, asset_dir: Path, service: RPCService
 ) -> None:
-    """Open the Settings window on its own thread (single instance)."""
+    """Open the Settings window (child process on macOS so Tk runs on its main thread)."""
     global _settings_open
     with _settings_lock:
         if _settings_open:
@@ -862,142 +1072,16 @@ def open_settings_dialog(
     def _ui() -> None:
         global _settings_open
         try:
-            import tkinter as tk
-            from tkinter import ttk
-
-            cfg = service.get_config()
-            root = tk.Tk()
-            root.title("Moonfin Discord RPC — Settings")
-            root.resizable(False, False)
-
-            if IS_WINDOWS and (asset_dir / "moonfin.ico").exists():
-                try:
-                    root.iconbitmap(str(asset_dir / "moonfin.ico"))
-                except tk.TclError:
-                    pass
-            elif (asset_dir / "moonfin.png").exists():
-                try:
-                    root.iconphoto(True, tk.PhotoImage(file=str(asset_dir / "moonfin.png")))
-                except tk.TclError:
-                    pass
-
-            frm = ttk.Frame(root, padding=14)
-            frm.grid(sticky="nsew")
-
-            url_var = tk.StringVar(value=cfg.get("JELLYFIN_URL", ""))
-            key_var = tk.StringVar(value=cfg.get("JELLYFIN_API_KEY", ""))
-            user_var = tk.StringVar(value=cfg.get("JELLYFIN_USERNAME", ""))
-            filter_var = tk.StringVar(value=cfg.get("JELLYFIN_CLIENT_FILTER", ""))
-            poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
-            upload_art_var = tk.BooleanVar(
-                value=cfg.get("UPLOAD_ARTWORK", "false") == "true"
-            )
-            show_key_var = tk.BooleanVar(value=False)
-            msg_var = tk.StringVar(value="")
-
-            rows = [
-                ("Jellyfin Server URL:", url_var, False),
-                ("Jellyfin API Key:", key_var, True),
-                ("Jellyfin Username:", user_var, False),
-                ("Client Filter (optional):", filter_var, False),
-                ("Poll Interval (2–60 seconds):", poll_var, False),
-            ]
-            key_entry: ttk.Entry | None = None
-            for r, (label, var, masked) in enumerate(rows):
-                ttk.Label(frm, text=label).grid(
-                    row=r, column=0, sticky="w", pady=4, padx=(0, 10)
+            if sys.platform == "darwin":
+                cmd = (
+                    [sys.executable, "--settings"]
+                    if getattr(sys, "frozen", False)
+                    else [sys.executable, str(Path(__file__).resolve()), "--settings"]
                 )
-                entry = ttk.Entry(
-                    frm, textvariable=var, width=40, show="•" if masked else ""
-                )
-                entry.grid(row=r, column=1, sticky="ew", pady=4)
-                if masked:
-                    key_entry = entry
-
-            def toggle_key() -> None:
-                if key_entry is not None:
-                    key_entry.configure(show="" if show_key_var.get() else "•")
-
-            ttk.Checkbutton(
-                frm, text="Show", variable=show_key_var, command=toggle_key
-            ).grid(row=1, column=2, padx=(6, 0))
-
-            ttk.Label(
-                frm,
-                text="Client Filter: blank = all apps, or e.g. 'Moonfin' to only scrobble Moonfin.",
-                foreground="#666",
-            ).grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(2, 0))
-
-            ttk.Checkbutton(
-                frm,
-                text="Proxy artwork via Litterbox (for LAN / firewalled servers)",
-                variable=upload_art_var,
-            ).grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 0))
-
-            msg_lbl = ttk.Label(frm, textvariable=msg_var, foreground="#444")
-            msg_lbl.grid(
-                row=len(rows) + 2, column=0, columnspan=3, sticky="w", pady=(8, 4)
-            )
-
-            def on_test() -> None:
-                u = url_var.get().strip()
-                k = key_var.get().strip()
-                if not u or not k:
-                    msg_lbl.configure(foreground="#b00020")
-                    msg_var.set("Enter Jellyfin Server URL and API Key first.")
-                    return
-                try:
-                    sessions = fetch_sessions(u, k)
-                    msg_lbl.configure(foreground="#1b5e20")
-                    msg_var.set(f"Connected ({len(sessions)} active server session(s)).")
-                except Exception as exc:  # noqa: BLE001
-                    msg_lbl.configure(foreground="#b00020")
-                    msg_var.set(_clamp(f"Connection failed: {exc}", 90))
-
-            def on_save() -> None:
-                try:
-                    raw_poll = int(poll_var.get().strip() or "10")
-                    if not (2 <= raw_poll <= 60):
-                        raise ValueError
-                    poll_val = str(raw_poll)
-                except ValueError:
-                    msg_lbl.configure(foreground="#b00020")
-                    msg_var.set("Poll Interval must be a number between 2 and 60.")
-                    return
-
-                new_cfg = build_config(
-                    {
-                        **cfg,
-                        "JELLYFIN_URL": url_var.get().strip(),
-                        "JELLYFIN_API_KEY": key_var.get().strip(),
-                        "JELLYFIN_USERNAME": user_var.get().strip(),
-                        "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
-                        "POLL_INTERVAL_SECONDS": poll_val,
-                        "UPLOAD_ARTWORK": "true" if upload_art_var.get() else "false",
-                    }
-                )
-                save_dotenv(config_path, new_cfg)
-                service.reload_config(new_cfg)
-                root.destroy()
-
-            btns = ttk.Frame(frm)
-            btns.grid(
-                row=len(rows) + 3, column=0, columnspan=3, sticky="e", pady=(8, 0)
-            )
-            ttk.Button(btns, text="Test Connection", command=on_test).pack(
-                side="left", padx=(0, 8)
-            )
-            ttk.Button(btns, text="Save", command=on_save).pack(side="left", padx=(0, 6))
-            ttk.Button(btns, text="Cancel", command=root.destroy).pack(side="left")
-
-            root.update_idletasks()
-            x = (root.winfo_screenwidth() - root.winfo_width()) // 2
-            y = (root.winfo_screenheight() - root.winfo_height()) // 2
-            root.geometry(f"+{x}+{y}")
-            root.lift()
-            root.attributes("-topmost", True)
-            root.after(150, lambda: root.attributes("-topmost", False))
-            root.mainloop()
+                subprocess.run(cmd, check=False)
+                service.reload_config(build_config(load_dotenv(config_path)))
+            else:
+                _run_settings_window(config_path, asset_dir, service)
         finally:
             with _settings_lock:
                 _settings_open = False
@@ -1180,11 +1264,17 @@ if IS_WINDOWS:
         return user32, shell32, kernel32
 
     def acquire_single_instance_mutex() -> Any:
-        _, _, kernel32 = _setup_win32()
-        handle = kernel32.CreateMutexW(
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(
             None, False, "Local\\MoonfinDiscordRPC_SingleInstance"
         )
-        if ctypes.get_last_error() == 183 or kernel32.GetLastError() == 183:
+        if ctypes.get_last_error() == 183:
             return None
         return handle
 
@@ -1510,6 +1600,32 @@ def run_self_tests() -> None:
         assert build_config(load_dotenv(p)) == cfg_up
 
     assert len(_unix_ipc_candidates()) >= PIPE_COUNT
+    assert _safe_int("10s", 10, "POLL_INTERVAL_SECONDS") == 10
+    assert _safe_int("7", 10, "POLL_INTERVAL_SECONDS") == 7
+
+    # Offline test for multipart builder and uguu.se -> Litterbox fallback.
+    body, ct = _build_multipart(
+        "fileToUpload", "poster.jpg", b"\xff\xd8\xff", extra_fields=(("time", "12h"),)
+    )
+    assert ct.startswith("multipart/form-data; boundary=")
+    assert b'name="time"\r\n\r\n12h\r\n' in body and b"\xff\xd8\xff" in body
+
+    from unittest.mock import MagicMock, patch
+
+    fake_resp = MagicMock()
+    fake_resp.__enter__.return_value.read.return_value = b"\xff\xd8\xff\xe0"
+    with (
+        patch("urllib.request.urlopen", return_value=fake_resp),
+        patch.object(sys.modules[__name__], "_upload_to_uguu", return_value=None),
+        patch.object(
+            sys.modules[__name__],
+            "_upload_to_litterbox",
+            return_value=("https://litter.catbox.moe/fallback.jpg", LITTERBOX_CACHE_TTL_SEC),
+        ),
+    ):
+        res = upload_poster_to_host("https://jellyfin.example.com", "key", "ser456")
+        assert res == ("https://litter.catbox.moe/fallback.jpg", LITTERBOX_CACHE_TTL_SEC)
+
     asset_dir = get_asset_dir()
     assert (asset_dir / "moonfin.ico").exists()
     assert (asset_dir / "moonfin.png").exists()
@@ -1523,6 +1639,9 @@ def main() -> int:
 
     asset_dir = get_asset_dir()
     config_path = get_config_path()
+    if "--settings" in sys.argv:
+        _run_settings_window(config_path, asset_dir, service=None)
+        return 0
     setup_logging(config_path.with_name("moonfin_rpc.log"))
     log.info("Starting Moonfin Discord RPC v%s (config=%s)", APP_VERSION, config_path)
     cfg = build_config(load_dotenv(config_path))
