@@ -28,7 +28,7 @@ from typing import Any
 TICKS_PER_SECOND = 10_000_000
 PIPE_COUNT = 10
 SEEK_DRIFT_THRESHOLD_SEC = 5
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
 DEFAULT_SMALL_IMAGE_KEY = "moonfin"
 IS_WINDOWS = sys.platform == "win32"
@@ -78,6 +78,7 @@ ENV_KEYS = (
 )
 
 MDBLIST_API_BASE = "https://api.mdblist.com"
+TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 METAHUB_POSTER_URL = "https://images.metahub.space/poster/medium/{imdb_id}/img"
 LITTERBOX_API_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
 UGUU_API_URL = "https://uguu.se/upload"
@@ -494,9 +495,13 @@ def fetch_item_provider_ids(
 
 
 def _fetch_mdblist_poster(
-    api_key: str, item_type: str, provider_ids: dict[str, str], image_id: str
+    api_key: str,
+    item_type: str,
+    provider_ids: dict[str, str],
+    image_id: str,
+    season_number: int | None = None,
 ) -> tuple[str, int] | None:
-    """Resolve a poster URL from MDBList using TMDB or IMDb ID."""
+    """Resolve a season poster (if available) or show/movie poster from MDBList."""
     tmdb_id = (provider_ids.get("Tmdb") or "").strip()
     imdb_id = (provider_ids.get("Imdb") or "").strip()
     if tmdb_id and item_type in ("Movie", "Episode", "Series"):
@@ -517,6 +522,20 @@ def _fetch_mdblist_poster(
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+        if season_number is not None:
+            for season in payload.get("seasons") or []:
+                if season.get("season_number") == season_number:
+                    spath = (season.get("poster_path") or "").strip()
+                    if spath.startswith("/"):
+                        poster = f"{TMDB_POSTER_BASE}{spath}"
+                        log.info(
+                            "MDBList S%d poster resolved for %s -> %s",
+                            season_number,
+                            image_id,
+                            poster,
+                        )
+                        return poster, PUBLIC_ARTWORK_CACHE_TTL_SEC
+                    break
         poster = (payload.get("poster") or "").strip()
         if poster.startswith("https://"):
             log.info("MDBList poster resolved for %s -> %s", image_id, poster)
@@ -557,12 +576,19 @@ def resolve_artwork_url(
     item_type: str,
     mdblist_api_key: str = "",
     upload_artwork: bool = False,
+    season_number: int | None = None,
 ) -> tuple[str, int] | None:
     """Resolve public poster URL: MDBList -> Metahub IMDb -> temp host (if enabled)."""
     if item_type in ("Movie", "Episode", "Series"):
         pids = fetch_item_provider_ids(jellyfin_url, api_key, image_id)
         if mdblist_api_key:
-            res = _fetch_mdblist_poster(mdblist_api_key, item_type, pids, image_id)
+            res = _fetch_mdblist_poster(
+                mdblist_api_key,
+                item_type,
+                pids,
+                image_id,
+                season_number=season_number,
+            )
             if res:
                 return res
         res = _fetch_metahub_poster(pids, image_id)
@@ -963,16 +989,27 @@ class RPCService:
                         activity, curr_meta = build_activity(
                             session, jf_url, small_image, now=now
                         )
-                        item_type = (session.get("NowPlayingItem") or {}).get("Type") or ""
+                        now_item = session.get("NowPlayingItem") or {}
+                        item_type = now_item.get("Type") or ""
+                        season_num = (
+                            now_item.get("ParentIndexNumber")
+                            if item_type == "Episode"
+                            else None
+                        )
                         image_id = curr_meta[0][4]
+                        cache_key = (
+                            f"{image_id}:s{season_num}"
+                            if season_num is not None
+                            else image_id
+                        )
                         mdblist_key = cfg.get("MDBLIST_API_KEY", "")
                         upload_art = cfg.get("UPLOAD_ARTWORK") == "true"
                         if item_type in ("Movie", "Episode", "Series") or upload_art:
-                            cached = artwork_cache.get(image_id)
+                            cached = artwork_cache.get(cache_key)
                             pub_url: str | None = None
                             if cached and now < cached[1]:
                                 pub_url = cached[0]
-                            elif now >= upload_backoff.get(image_id, 0.0):
+                            elif now >= upload_backoff.get(cache_key, 0.0):
                                 resolved = resolve_artwork_url(
                                     jf_url,
                                     api_key,
@@ -980,13 +1017,14 @@ class RPCService:
                                     item_type,
                                     mdblist_api_key=mdblist_key,
                                     upload_artwork=upload_art,
+                                    season_number=season_num,
                                 )
                                 if resolved:
                                     pub_url, ttl_sec = resolved
-                                    artwork_cache[image_id] = (pub_url, now + ttl_sec)
-                                    upload_backoff.pop(image_id, None)
+                                    artwork_cache[cache_key] = (pub_url, now + ttl_sec)
+                                    upload_backoff.pop(cache_key, None)
                                 else:
-                                    upload_backoff[image_id] = (
+                                    upload_backoff[cache_key] = (
                                         now + UPLOAD_RETRY_BACKOFF_SEC
                                     )
                             if pub_url:
@@ -1765,6 +1803,22 @@ def run_self_tests() -> None:
     ):
         assert resolve_artwork_url("https://jf", "k", "ser456", "Episode", mdblist_api_key="mdb123")[0] == "https://image.tmdb.org/p.jpg"
         assert resolve_artwork_url("https://jf", "k", "ser456", "Episode", mdblist_api_key="")[0] == "https://images.metahub.space/poster/medium/tt11218290/img"
+
+    # Offline test for MDBList per-season poster vs show-poster fallback.
+    mdb_payload = json.dumps(
+        {
+            "poster": "https://image.tmdb.org/t/p/original/show.jpg",
+            "seasons": [
+                {"season_number": 1, "poster_path": "/s1.jpg"},
+                {"season_number": 2, "poster_path": None},
+            ],
+        }
+    ).encode("utf-8")
+    mdb_resp = MagicMock()
+    mdb_resp.__enter__.return_value.read.return_value = mdb_payload
+    with patch("urllib.request.urlopen", return_value=mdb_resp):
+        assert _fetch_mdblist_poster("k", "Episode", {"Tmdb": "1"}, "ser1", season_number=1)[0] == f"{TMDB_POSTER_BASE}/s1.jpg"
+        assert _fetch_mdblist_poster("k", "Episode", {"Tmdb": "1"}, "ser1", season_number=2)[0] == "https://image.tmdb.org/t/p/original/show.jpg"
 
     asset_dir = get_asset_dir()
     assert (asset_dir / "moonfin.ico").exists()
