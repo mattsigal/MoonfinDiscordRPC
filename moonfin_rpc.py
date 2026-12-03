@@ -28,7 +28,7 @@ from typing import Any
 TICKS_PER_SECOND = 10_000_000
 PIPE_COUNT = 10
 SEEK_DRIFT_THRESHOLD_SEC = 5
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
 DEFAULT_SMALL_IMAGE_KEY = "moonfin"
 IS_WINDOWS = sys.platform == "win32"
@@ -73,11 +73,15 @@ ENV_KEYS = (
     "DISCORD_SMALL_IMAGE_KEY",
     "POLL_INTERVAL_SECONDS",
     "PAUSE_TIMEOUT_SECONDS",
+    "MDBLIST_API_KEY",
     "UPLOAD_ARTWORK",
 )
 
+MDBLIST_API_BASE = "https://api.mdblist.com"
+METAHUB_POSTER_URL = "https://images.metahub.space/poster/medium/{imdb_id}/img"
 LITTERBOX_API_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
 UGUU_API_URL = "https://uguu.se/upload"
+PUBLIC_ARTWORK_CACHE_TTL_SEC = 24 * 3600
 LITTERBOX_CACHE_TTL_SEC = 10 * 3600  # Refresh before 12h expiry
 UGUU_CACHE_TTL_SEC = int(2.5 * 3600)  # Refresh before 3h expiry
 UPLOAD_RETRY_BACKOFF_SEC = 60
@@ -179,6 +183,9 @@ def build_config(raw_cfg: dict[str, str]) -> dict[str, str]:
         ).strip(),
         "PAUSE_TIMEOUT_SECONDS": (
             raw_cfg.get("PAUSE_TIMEOUT_SECONDS") or "0"
+        ).strip(),
+        "MDBLIST_API_KEY": (
+            raw_cfg.get("MDBLIST_API_KEY") or os.environ.get("MDBLIST_API_KEY", "")
         ).strip(),
         "UPLOAD_ARTWORK": (
             "true"
@@ -462,6 +469,109 @@ def _upload_to_litterbox(img_bytes: bytes, image_id: str) -> tuple[str, int] | N
     except NETWORK_ERRORS as exc:
         log.warning("Litterbox upload failed for %s: %s", image_id, exc)
         return None
+
+
+def fetch_item_provider_ids(
+    jellyfin_url: str, api_key: str, item_id: str
+) -> dict[str, str]:
+    """Fetch Jellyfin ProviderIds (Imdb, Tmdb, etc.) for a Movie or Series."""
+    url = f"{jellyfin_url.rstrip('/')}/Items?Ids={item_id}&Fields=ProviderIds"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "X-Emby-Token": api_key,
+            "Authorization": f'MediaBrowser Token="{api_key}"',
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            items = json.loads(resp.read().decode("utf-8")).get("Items") or []
+        return dict((items[0].get("ProviderIds") or {})) if items else {}
+    except (*NETWORK_ERRORS, json.JSONDecodeError) as exc:
+        log.warning("Failed to fetch ProviderIds for %s: %s", item_id, exc)
+        return {}
+
+
+def _fetch_mdblist_poster(
+    api_key: str, item_type: str, provider_ids: dict[str, str], image_id: str
+) -> tuple[str, int] | None:
+    """Resolve a poster URL from MDBList using TMDB or IMDb ID."""
+    tmdb_id = (provider_ids.get("Tmdb") or "").strip()
+    imdb_id = (provider_ids.get("Imdb") or "").strip()
+    if tmdb_id and item_type in ("Movie", "Episode", "Series"):
+        media = "movie" if item_type == "Movie" else "show"
+        url = f"{MDBLIST_API_BASE}/tmdb/{media}/{tmdb_id}/?apikey={api_key}"
+    elif imdb_id:
+        url = f"{MDBLIST_API_BASE}/imdb/{imdb_id}/?apikey={api_key}"
+    else:
+        return None
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"MoonfinDiscordRPC/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        poster = (payload.get("poster") or "").strip()
+        if poster.startswith("https://"):
+            log.info("MDBList poster resolved for %s -> %s", image_id, poster)
+            return poster, PUBLIC_ARTWORK_CACHE_TTL_SEC
+        log.warning("MDBList returned no poster for %s", image_id)
+        return None
+    except (*NETWORK_ERRORS, json.JSONDecodeError) as exc:
+        log.warning("MDBList lookup failed for %s: %s", image_id, exc)
+        return None
+
+
+def _fetch_metahub_poster(
+    provider_ids: dict[str, str], image_id: str
+) -> tuple[str, int] | None:
+    """Verify public IMDb poster on Metahub CDN (no API key, no upload)."""
+    imdb_id = (provider_ids.get("Imdb") or "").strip()
+    if not imdb_id:
+        return None
+    url = METAHUB_POSTER_URL.format(imdb_id=imdb_id)
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": f"MoonfinDiscordRPC/{APP_VERSION}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6):
+            log.info("Metahub IMDb poster resolved for %s -> %s", image_id, url)
+            return url, PUBLIC_ARTWORK_CACHE_TTL_SEC
+    except NETWORK_ERRORS as exc:
+        log.warning("Metahub poster check failed for %s (%s): %s", image_id, imdb_id, exc)
+        return None
+
+
+def resolve_artwork_url(
+    jellyfin_url: str,
+    api_key: str,
+    image_id: str,
+    item_type: str,
+    mdblist_api_key: str = "",
+    upload_artwork: bool = False,
+) -> tuple[str, int] | None:
+    """Resolve public poster URL: MDBList -> Metahub IMDb -> temp host (if enabled)."""
+    if item_type in ("Movie", "Episode", "Series"):
+        pids = fetch_item_provider_ids(jellyfin_url, api_key, image_id)
+        if mdblist_api_key:
+            res = _fetch_mdblist_poster(mdblist_api_key, item_type, pids, image_id)
+            if res:
+                return res
+        res = _fetch_metahub_poster(pids, image_id)
+        if res:
+            return res
+
+    if upload_artwork:
+        return upload_poster_to_host(jellyfin_url, api_key, image_id)
+    return None
 
 
 def upload_poster_to_host(
@@ -853,18 +963,26 @@ class RPCService:
                         activity, curr_meta = build_activity(
                             session, jf_url, small_image, now=now
                         )
-                        if cfg.get("UPLOAD_ARTWORK") == "true":
-                            image_id = curr_meta[0][4]
+                        item_type = (session.get("NowPlayingItem") or {}).get("Type") or ""
+                        image_id = curr_meta[0][4]
+                        mdblist_key = cfg.get("MDBLIST_API_KEY", "")
+                        upload_art = cfg.get("UPLOAD_ARTWORK") == "true"
+                        if item_type in ("Movie", "Episode", "Series") or upload_art:
                             cached = artwork_cache.get(image_id)
                             pub_url: str | None = None
                             if cached and now < cached[1]:
                                 pub_url = cached[0]
                             elif now >= upload_backoff.get(image_id, 0.0):
-                                uploaded = upload_poster_to_host(
-                                    jf_url, api_key, image_id
+                                resolved = resolve_artwork_url(
+                                    jf_url,
+                                    api_key,
+                                    image_id,
+                                    item_type,
+                                    mdblist_api_key=mdblist_key,
+                                    upload_artwork=upload_art,
                                 )
-                                if uploaded:
-                                    pub_url, ttl_sec = uploaded
+                                if resolved:
+                                    pub_url, ttl_sec = resolved
                                     artwork_cache[image_id] = (pub_url, now + ttl_sec)
                                     upload_backoff.pop(image_id, None)
                                 else:
@@ -879,7 +997,6 @@ class RPCService:
                             curr_meta[0] + (activity["assets"]["large_image"],),
                             curr_meta[1],
                         )
-                        item_type = (session.get("NowPlayingItem") or {}).get("Type")
                         label = (
                             activity.get("state") or activity["details"]
                             if item_type == "Episode"
@@ -957,8 +1074,10 @@ def _run_settings_window(
     user_var = tk.StringVar(value=cfg.get("JELLYFIN_USERNAME", ""))
     filter_var = tk.StringVar(value=cfg.get("JELLYFIN_CLIENT_FILTER", ""))
     poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
+    mdblist_var = tk.StringVar(value=cfg.get("MDBLIST_API_KEY", ""))
     upload_art_var = tk.BooleanVar(value=cfg.get("UPLOAD_ARTWORK", "false") == "true")
     show_key_var = tk.BooleanVar(value=False)
+    show_mdblist_var = tk.BooleanVar(value=False)
     msg_var = tk.StringVar(value="")
 
     rows = [
@@ -967,22 +1086,32 @@ def _run_settings_window(
         ("Jellyfin Username:", user_var, False),
         ("Client Filter (optional):", filter_var, False),
         ("Poll Interval (2–60 seconds):", poll_var, False),
+        ("MDBList API Key (optional):", mdblist_var, True),
     ]
-    key_entry: ttk.Entry | None = None
+    masked_entries: dict[int, ttk.Entry] = {}
     for r, (label, var, masked) in enumerate(rows):
         ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
         entry = ttk.Entry(frm, textvariable=var, width=40, show="•" if masked else "")
         entry.grid(row=r, column=1, sticky="ew", pady=4)
         if masked:
-            key_entry = entry
-
-    def toggle_key() -> None:
-        if key_entry is not None:
-            key_entry.configure(show="" if show_key_var.get() else "•")
+            masked_entries[r] = entry
 
     ttk.Checkbutton(
-        frm, text="Show", variable=show_key_var, command=toggle_key
+        frm,
+        text="Show",
+        variable=show_key_var,
+        command=lambda: masked_entries[1].configure(
+            show="" if show_key_var.get() else "•"
+        ),
     ).grid(row=1, column=2, padx=(6, 0))
+    ttk.Checkbutton(
+        frm,
+        text="Show",
+        variable=show_mdblist_var,
+        command=lambda: masked_entries[5].configure(
+            show="" if show_mdblist_var.get() else "•"
+        ),
+    ).grid(row=5, column=2, padx=(6, 0))
 
     ttk.Label(
         frm,
@@ -992,7 +1121,7 @@ def _run_settings_window(
 
     ttk.Checkbutton(
         frm,
-        text="Proxy artwork via temporary host (for LAN / firewalled servers)",
+        text="Fallback: upload artwork via temporary host (music / non-IMDb items)",
         variable=upload_art_var,
     ).grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
@@ -1033,6 +1162,7 @@ def _run_settings_window(
                 "JELLYFIN_USERNAME": user_var.get().strip(),
                 "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
                 "POLL_INTERVAL_SECONDS": poll_val,
+                "MDBLIST_API_KEY": mdblist_var.get().strip(),
                 "UPLOAD_ARTWORK": "true" if upload_art_var.get() else "false",
             }
         )
@@ -1625,6 +1755,16 @@ def run_self_tests() -> None:
     ):
         res = upload_poster_to_host("https://jellyfin.example.com", "key", "ser456")
         assert res == ("https://litter.catbox.moe/fallback.jpg", LITTERBOX_CACHE_TTL_SEC)
+
+    # Offline test for artwork priority: MDBList -> Metahub IMDb -> temp host.
+    mod = sys.modules[__name__]
+    with (
+        patch.object(mod, "fetch_item_provider_ids", return_value={"Imdb": "tt11218290", "Tmdb": "218347"}),
+        patch.object(mod, "_fetch_mdblist_poster", return_value=("https://image.tmdb.org/p.jpg", PUBLIC_ARTWORK_CACHE_TTL_SEC)),
+        patch.object(mod, "_fetch_metahub_poster", return_value=("https://images.metahub.space/poster/medium/tt11218290/img", PUBLIC_ARTWORK_CACHE_TTL_SEC)),
+    ):
+        assert resolve_artwork_url("https://jf", "k", "ser456", "Episode", mdblist_api_key="mdb123")[0] == "https://image.tmdb.org/p.jpg"
+        assert resolve_artwork_url("https://jf", "k", "ser456", "Episode", mdblist_api_key="")[0] == "https://images.metahub.space/poster/medium/tt11218290/img"
 
     asset_dir = get_asset_dir()
     assert (asset_dir / "moonfin.ico").exists()
