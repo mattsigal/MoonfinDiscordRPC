@@ -89,6 +89,7 @@ To activate the connection, you need three details from your Jellyfin server:
    - **Poll Interval (2–60 seconds):** How often to check Jellyfin for playback changes (default `10` seconds).
    - **MDBList API Key (optional):** If provided, movie and show posters are resolved first via MDBList (using your Jellyfin item's TMDB/IMDb ID). Without a key, posters automatically resolve via the public IMDb poster CDN (`images.metahub.space`) with no uploads required.
    - **Fallback temporary host (optional, off by default):** Only needed for non-IMDb items (such as music albums or home videos) on LAN-only or firewalled servers; uploads a temporary expiring thumbnail (`uguu.se` → `litterbox.catbox.moe`).
+   - **Keep Discord status visible while paused (optional, off by default):** Keeps the Rich Presence active on Discord while playback is paused instead of clearing it immediately.
 4. Click **Test Connection** to verify the connection, then click **Save**.
 
 Settings are saved locally in your OS user configuration folder:

@@ -28,7 +28,7 @@ from typing import Any
 TICKS_PER_SECOND = 10_000_000
 PIPE_COUNT = 10
 SEEK_DRIFT_THRESHOLD_SEC = 5
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 DEFAULT_DISCORD_CLIENT_ID = "1575742747124699228"
 DEFAULT_SMALL_IMAGE_KEY = "moonfin"
 IS_WINDOWS = sys.platform == "win32"
@@ -1114,6 +1114,9 @@ def _run_settings_window(
     poll_var = tk.StringVar(value=cfg.get("POLL_INTERVAL_SECONDS", "10"))
     mdblist_var = tk.StringVar(value=cfg.get("MDBLIST_API_KEY", ""))
     upload_art_var = tk.BooleanVar(value=cfg.get("UPLOAD_ARTWORK", "false") == "true")
+    keep_paused_var = tk.BooleanVar(
+        value=_safe_int(cfg.get("PAUSE_TIMEOUT_SECONDS"), 0, "PAUSE_TIMEOUT_SECONDS") < 0
+    )
     show_key_var = tk.BooleanVar(value=False)
     show_mdblist_var = tk.BooleanVar(value=False)
     msg_var = tk.StringVar(value="")
@@ -1163,8 +1166,14 @@ def _run_settings_window(
         variable=upload_art_var,
     ).grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
+    ttk.Checkbutton(
+        frm,
+        text="Keep Discord status visible while paused",
+        variable=keep_paused_var,
+    ).grid(row=len(rows) + 2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
     msg_lbl = ttk.Label(frm, textvariable=msg_var, foreground="#444")
-    msg_lbl.grid(row=len(rows) + 2, column=0, columnspan=3, sticky="w", pady=(8, 4))
+    msg_lbl.grid(row=len(rows) + 3, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
     def on_test() -> None:
         u = url_var.get().strip()
@@ -1200,6 +1209,7 @@ def _run_settings_window(
                 "JELLYFIN_USERNAME": user_var.get().strip(),
                 "JELLYFIN_CLIENT_FILTER": filter_var.get().strip(),
                 "POLL_INTERVAL_SECONDS": poll_val,
+                "PAUSE_TIMEOUT_SECONDS": "-1" if keep_paused_var.get() else "0",
                 "MDBLIST_API_KEY": mdblist_var.get().strip(),
                 "UPLOAD_ARTWORK": "true" if upload_art_var.get() else "false",
             }
@@ -1210,7 +1220,7 @@ def _run_settings_window(
         root.destroy()
 
     btns = ttk.Frame(frm)
-    btns.grid(row=len(rows) + 3, column=0, columnspan=3, sticky="e", pady=(8, 0))
+    btns.grid(row=len(rows) + 4, column=0, columnspan=3, sticky="e", pady=(8, 0))
     ttk.Button(btns, text="Test Connection", command=on_test).pack(
         side="left", padx=(0, 8)
     )
